@@ -9,13 +9,13 @@
 
   inputs = {
     logos-module-builder.url = "github:logos-co/logos-module-builder/0.3.1";
-    logos-blockchain.url = "github:logos-blockchain/logos-blockchain?ref=0.3.4";
+    logos-blockchain.url = "github:logos-blockchain/logos-blockchain?ref=0.4.0";
     # Windows (x86_64-w64-mingw32) build of the node's C library (liblogos_blockchain.dll
-    # + import lib + header): logos-blockchain 0.3.4 + the logos-node-windows patches,
+    # + import lib + header): logos-blockchain 0.4.0 + the logos-node-windows patches,
     # built natively with MSYS2 MinGW64 and fully static runtime (imports only system DLLs).
     # See WINDOWS.md. Only used for the x86_64-windows target.
     logos-blockchain-win = {
-      url = "https://github.com/yayguru/logos-blockchain-module/releases/download/v0.3.4-windows.3/logos_blockchain-0.3.4-windows-x86_64-gnu.tar.gz";
+      url = "https://github.com/yayguru/logos-blockchain-module/releases/download/v0.4.0-windows.1/logos_blockchain-0.4.0-windows-x86_64-gnu.tar.gz";
       flake = false;
     };
   };
@@ -61,7 +61,7 @@
         postFixup = "";
       });
 
-      winLib = nixpkgs.legacyPackages.x86_64-linux.runCommand "logos-blockchain-c-0.3.4-win64" {} ''
+      winLib = nixpkgs.legacyPackages.x86_64-linux.runCommand "logos-blockchain-c-0.4.0-win64" {} ''
         mkdir -p $out/lib $out/include
         # Rust's windows-gnu cdylib is named logos_blockchain.dll (no lib prefix);
         # the import library records that name, so it is shipped under it.

@@ -87,8 +87,12 @@ public:
     [[nodiscard]] static StdLogosResult participate(
         const std::string& config_path,
         const std::string& output_dir,
-        const std::string& external_address
+        const std::string& external_address,
+        uint64_t external_port
     );
+    // The config a node started from config_path would run with, as YAML with
+    // the keystore merged in and the secrets redacted. Needs no running node.
+    [[nodiscard]] static StdLogosResult show_config(const std::string& config_path);
 
     // Keystore
     // The keystore stands alone since node 0.3.3: the config no longer lists its
@@ -231,9 +235,12 @@ public:
     [[nodiscard]] StdLogosResult sdp_post_activity(const std::string& request_json) const;
     [[nodiscard]] StdLogosResult sdp_post_withdrawal(const std::string& request_json) const;
 
+    // Blend
+    // optional_service_note_id_hex may be empty: the node then picks the smallest unlocked
+    // note held by its blend ZK key that meets the minimum stake.
     [[nodiscard]] StdLogosResult blend_join_as_core_node(
         const std::string& locator,
-        const std::string& locked_note_id_hex
+        const std::string& optional_service_note_id_hex
     ) const;
     [[nodiscard]] StdLogosResult blend_info() const;
 
@@ -265,7 +272,8 @@ public:
 
     // Time
     // Consensus time info as JSON:
-    //   { slot_duration_ms, genesis_time_unix_ms, current_slot, current_epoch }
+    //   { genesis_time, current_slot, current_epoch,
+    //     era_timings: { "<first epoch>": { slot_duration_ms, slots_per_epoch } } }
     [[nodiscard]] StdLogosResult get_time_info() const;
 
     // PoW

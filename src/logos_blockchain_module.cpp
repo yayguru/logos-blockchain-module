@@ -10,6 +10,7 @@
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <optional>
 #include <fstream>
@@ -1061,14 +1062,36 @@ StdLogosResult LogosBlockchainModule::purge_state() const {
 StdLogosResult LogosBlockchainModule::participate(
     const std::string& config_path,
     const std::string& output_dir,
-    const std::string& external_address
+    const std::string& external_address,
+    const uint64_t external_port
 ) {
+    if (external_port > UINT16_MAX) {
+        return result::err("Invalid external_port (65535 at most, 0 for none).");
+    }
     const std::string config = localPathFromFileUrl(config_path);
     const std::string output = localPathFromFileUrl(output_dir);
     const char* external_address_ptr = external_address.empty() ? nullptr : external_address.c_str();
+    const uint16_t port = static_cast<uint16_t>(external_port);
+    const uint16_t* external_port_ptr = port == 0 ? nullptr : &port;
 
-    OperationStatus status = ::participate(config.c_str(), output.c_str(), external_address_ptr);
+    OperationStatus status = ::participate(config.c_str(), output.c_str(), external_address_ptr, external_port_ptr);
     return result::from_operation_status(status);
+}
+
+StdLogosResult LogosBlockchainModule::show_config(const std::string& config_path) {
+    const std::string config = localPathFromFileUrl(config_path);
+
+    auto [value, error] = ::show_config(config.c_str());
+    if (!is_ok(&error)) {
+        return result::err(operation_status::take_message(error));
+    }
+
+    std::string out(value);
+    OperationStatus free_status = free_cstring(value);
+    if (!is_ok(&free_status)) {
+        fprintf(stderr, "Failed to free config string: %s\n", operation_status::take_message(free_status).c_str());
+    }
+    return result::ok(std::move(out));
 }
 
 // Keystore
@@ -2239,7 +2262,7 @@ StdLogosResult LogosBlockchainModule::submit_signed_transaction(const std::strin
 
 StdLogosResult LogosBlockchainModule::blend_join_as_core_node(
     const std::string& locator,
-    const std::string& locked_note_id_hex
+    const std::string& optional_service_note_id_hex
 ) const {
     if (!node) {
         return result::err("The node is not running.");
@@ -2249,12 +2272,16 @@ StdLogosResult LogosBlockchainModule::blend_join_as_core_node(
         return result::err("Invalid locator (must not be empty).");
     }
 
-    const std::vector<uint8_t> locked_note_id_bytes = parse_address_hex(locked_note_id_hex);
-    if (locked_note_id_bytes.empty() || static_cast<int>(locked_note_id_bytes.size()) != ADDRESS_BYTES) {
-        return result::err("Invalid locked_note_id_hex (64 hex characters required).");
+    std::vector<uint8_t> service_note_id_bytes;
+    if (!optional_service_note_id_hex.empty()) {
+        service_note_id_bytes = parse_address_hex(optional_service_note_id_hex);
+        if (static_cast<int>(service_note_id_bytes.size()) != ADDRESS_BYTES) {
+            return result::err("Invalid optional_service_note_id_hex (64 hex characters required, or empty to let the node pick).");
+        }
     }
+    const uint8_t* service_note_id = service_note_id_bytes.empty() ? nullptr : service_note_id_bytes.data();
 
-    auto [value, error] = ::blend_join_as_core_node(node, locator.c_str(), locked_note_id_bytes.data());
+    auto [value, error] = ::blend_join_as_core_node(node, locator.c_str(), service_note_id);
     if (!is_ok(&error)) {
         return result::err(operation_status::take_message(error));
     }
@@ -2484,11 +2511,61 @@ StdLogosResult LogosBlockchainModule::get_time_info() const {
         return result::err(operation_status::take_message(error));
     }
 
+    std::time_t genesis = static_cast<std::time_t>(value->genesis_time_unix);
+    std::tm genesis_tm{};
+#ifdef _WIN32
+    gmtime_s(&genesis_tm, &genesis);
+#else
+    gmtime_r(&genesis, &genesis_tm);
+#endif
+    char genesis_time[sizeof "YYYY-MM-DDTHH:MM:SSZ"];
+    std::strftime(genesis_time, sizeof genesis_time, "%Y-%m-%dT%H:%M:%SZ", &genesis_tm);
+
+    json era_timings = json::object();
+    for (size_t i = 0; i < value->era_timings_len; ++i) {
+        const EraTiming& era = value->era_timings[i];
+        era_timings[std::to_string(era.first_epoch)] = {
+            {"slot_duration_ms", static_cast<int64_t>(era.slot_duration_ms)},
+            {"slots_per_epoch", static_cast<int64_t>(era.slots_per_epoch)},
+        };
+    }
+
     json obj;
-    obj["slot_duration_ms"] = static_cast<int64_t>(value->slot_duration_ms);
-    obj["genesis_time_unix_ms"] = value->genesis_time_unix_ms;
+    obj["genesis_time"] = genesis_time;
     obj["current_slot"] = static_cast<int64_t>(value->current_slot);
     obj["current_epoch"] = value->current_epoch;
+    obj["era_timings"] = std::move(era_timings);
+
+    // Legacy fields (0.3.x payload) kept for UIs that compute a slot's wall
+    // time as genesis_time_unix_ms + slot * slot_duration_ms. With eras the
+    // slot length can change, so these describe the era the chain is in now:
+    // genesis_time_unix_ms is that era's start shifted back by its start slot,
+    // which keeps the formula exact for every slot of the current era.
+    {
+        std::vector<EraTiming> eras(value->era_timings, value->era_timings + value->era_timings_len);
+        std::sort(eras.begin(), eras.end(), [](const EraTiming& a, const EraTiming& b) {
+            return a.first_epoch < b.first_epoch;
+        });
+        int64_t era_start_ms = static_cast<int64_t>(value->genesis_time_unix) * 1000;
+        uint64_t era_start_slot = 0;
+        uint64_t duration = 0;
+        for (size_t i = 0; i < eras.size(); ++i) {
+            if (eras[i].first_epoch > value->current_epoch) {
+                break;
+            }
+            if (i > 0) {
+                const uint64_t epochs = static_cast<uint64_t>(eras[i].first_epoch - eras[i - 1].first_epoch);
+                const uint64_t slots = epochs * eras[i - 1].slots_per_epoch;
+                era_start_slot += slots;
+                era_start_ms += static_cast<int64_t>(slots * eras[i - 1].slot_duration_ms);
+            }
+            duration = eras[i].slot_duration_ms;
+        }
+        if (duration > 0) {
+            obj["slot_duration_ms"] = static_cast<int64_t>(duration);
+            obj["genesis_time_unix_ms"] = era_start_ms - static_cast<int64_t>(era_start_slot * duration);
+        }
+    }
 
     OperationStatus free_status = free_time_info(value);
     if (!is_ok(&free_status)) {

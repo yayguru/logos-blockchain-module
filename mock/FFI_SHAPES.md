@@ -327,6 +327,7 @@ The caller signs its own ops and then submits `{mantle_tx: funded_tx, ops_proofs
 
 ### 2.10 Others returning strings
 - `get_peer_id(config_path)`: a base58 PeerId, no node needed.
+- `show_config(config_path)`: the effective config as YAML, secrets redacted, no node needed.
 - `generate_key(...)`: the key id.
 - `get_build_version_info()`: JSON.
 
@@ -363,13 +364,13 @@ The module renders each of these into JSON or hex. **The FFI never returns JSON 
 ```
 
 ### 3.3 `get_time_info(node) -> TimeInfo*` - `cb/api/time.rs:13-121`
-- **Fields:** `{slot_duration_ms u64, genesis_time_unix_ms i64, current_slot u64, current_epoch u32}`, taken from the time service's latest wall-clock tick (`services/time/src/lib.rs:169-195`).
+- **Fields:** `{genesis_time_unix i64, current_slot u64, current_epoch u32, era_timings *EraTiming, era_timings_len usize}`, `EraTiming = {first_epoch u32, slot_duration_ms u64, slots_per_epoch u64}`, one per era in order; taken from the time service's latest wall-clock tick (`services/time/src/lib.rs:169-195`).
   - slot = floor((now − genesis) / slot_duration), 0 before genesis (`consensus/cryptarchia-engine/src/time.rs`).
   - epoch = slot / epoch_length (§4.2).
 - **Errors:** `RelayError`, `ChannelSendError`, `ChannelReceiveError`, `ServiceError`.
 - **Module JSON** (`module:...cpp:1882-1905`), devnet at 2026-10-06T12:00Z:
 ```json
-{"slot_duration_ms":1000,"genesis_time_unix_ms":1790598600000,"current_slot":689400,"current_epoch":19}
+{"genesis_time":"2026-09-28T12:30:00Z","current_slot":689400,"current_epoch":19,"era_timings":{"0":{"slot_duration_ms":1000,"slots_per_epoch":36000}}}
 ```
 
 ### 3.4 `get_network_info(node) -> NetworkInfo` (by value) - `cb/api/network.rs:9-94`
@@ -488,7 +489,7 @@ The module renders each of these into JSON or hex. **The FFI never returns JSON 
 - **Locator:** a multiaddr string, e.g. `/ip4/203.0.113.5/udp/3000/quic-v1`, ≤ 329 B.
   - The code rejects an unspecified IP (`0.0.0.0` / `::`) and a `/p2p/` component (`core/src/sdp/mod.rs:189-213`).
   - Bad UTF-8 or a bad parse gives `ValidationError` "`locator` is not valid UTF-8." / "`locator` is not a valid locator.".
-- **`service_note_id`:** Fr LE bytes. Invalid gives `ValidationError` "Invalid `service_note_id` bytes.".
+- **`service_note_id`:** Fr LE bytes. Invalid gives `ValidationError` "Invalid `service_note_id` bytes.". Null lets the node pick the smallest unlocked note held by its blend ZK key that meets the min stake; `NotFound` "blend ZK key …: holds no notes" / "… no single note meets min stake …" when none qualifies.
 - **Flow:** compute the DeclarationId (§0.4), fund from the SDP `funding_pk`, check `max_tx_fee`, sign, mempool, `Ok(id)` (`services/blend/src/lib.rs:294-342`, `services/sdp/src/lib.rs:493-563`, `nodes/node/binary/src/generic_services/sdp/wallet.rs:40-79`).
 - **Synchronous failures** (funding, fee cap, signing because the wallet doesn't own the note, mempool) **drop the reply channel**. That surfaces as a generic `RelayError` "Failed to join blend network: Failed to receive a message from the SDP service: channel closed" (`services/sdp/src/api.rs:17-24`).
 - **Ledger-level rejections** (duplicate declaration/provider/zk id, note < min stake 1e9, note already used, nonexistent note, bad signatures; `core/src/mantle/ops/sdp/mod.rs:22-80`) happen later and are **never reported** back to the caller.

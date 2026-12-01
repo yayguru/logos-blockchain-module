@@ -16,7 +16,8 @@ module blockchain_module {
   method does_state_exist() -> result
   method purge_state() -> result
   method generate_user_config(json_args: tstr) -> result
-  method participate(config_path: tstr, output_dir: tstr, external_address: tstr) -> result
+  method participate(config_path: tstr, output_dir: tstr, external_address: tstr, external_port: uint) -> result
+  method show_config(config_path: tstr) -> result
   method generate_key(keystore_path: tstr, key_type: tstr, key_title: tstr) -> result
   method add_key(keystore_path: tstr, key_type: tstr, key_hex: tstr, key_title: tstr) -> result
   method remove_key(keystore_path: tstr, key_title: tstr) -> result
@@ -45,7 +46,7 @@ module blockchain_module {
   method sdp_post_declaration(request_json: tstr) -> result
   method sdp_post_activity(request_json: tstr) -> result
   method sdp_post_withdrawal(request_json: tstr) -> result
-  method blend_join_as_core_node(locator: tstr, locked_note_id_hex: tstr) -> result
+  method blend_join_as_core_node(locator: tstr, optional_service_note_id_hex: tstr) -> result
   method blend_info() -> result
   method get_chain_id() -> result
   method collectOpenMetricsText() -> tstr
