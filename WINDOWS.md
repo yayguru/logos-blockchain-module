@@ -9,21 +9,24 @@ It packages the Logos blockchain node as a Logos Basecamp module for Windows 10/
 | File | Built by | Notes |
 |---|---|---|
 | `blockchain_module_plugin.dll` | this flake, Nix MinGW cross (`logos-module-builder` / `mkWindowsPkgs`, Qt 6.11.1, GCC 15.2) | same toolchain as Basecamp 0.4.0 for Windows |
-| `logos_blockchain.dll` | `logos-blockchain` 0.3.4 `c-bindings` crate (`logos-blockchain-c`), native MSYS2 MinGW64 + Rust `x86_64-pc-windows-gnu` | C++ runtime and winpthreads linked statically, imports only Windows system DLLs |
+| `logos_blockchain.dll` | `logos-blockchain` 0.4.0 `c-bindings` crate (`logos-blockchain-c`), native MSYS2 MinGW64 + Rust `x86_64-pc-windows-gnu` | C++ runtime and winpthreads linked statically, imports only Windows system DLLs |
 | `libfyaml.dll` | libfyaml 0.9.6, CMake build | |
 
 Basecamp provides Qt, OpenSSL, libstdc++/libgcc/mcfgthread, zstd etc.
 
 ## Changes against upstream
 
-Node (`logos-blockchain` 0.3.4, plus the patches of [logos-node-windows](https://github.com/yayguru/logos-node-windows)):
+Node (`logos-blockchain` 0.4.0 — testnet v0.4.0, hard fork at epoch 17 — plus the Windows patches of
+[logos-node-windows](https://github.com/yayguru/logos-node-windows), ported from 0.3.4):
 
 * `tracing/src/logging/local.rs`: the rolling log file's `<prefix>.latest` symlink is not created on Windows.
   Creating a symlink needs an elevated token or Developer Mode; without it the node panicked at start
   with `os error 1314`. Basecamp always configures file logging, so every normal user hit this.
-* Wallet / MMR (logos-node-windows `node-0.3.4-v12-memfix.patch`, on top of the v11 patch): tracked voucher
-  Merkle paths are shared between per-block wallet states (`push_with_lazy_paths`) instead of being cloned
-  on every block. That clone was the memory leak (~5 GB over ~8 h on a long-running node).
+* Blend: the local-queue proposal budget fix of build 11 (pending/core/edge).
+* PoW: claims left unsettled behind the node's own block are re-queued (`requeue_unsettled_claims`, ported to
+  the 0.4.0 era schedule).
+* C API extras for channels and SDP (`channel_ops.rs`, `sdp_ops.rs`), and a local rapidsnark build patch.
+* Dropped against 0.3.4: the wallet/MMR memory fix and the leadership/epoch changes — both are upstream in 0.4.0.
 
 Module (this repository, branch `windows-x86_64`):
 
@@ -64,16 +67,17 @@ Step-by-step user guide (download, install, back up keys, mining, stake, updatin
 
 Short version:
 
-1. Install Logos Basecamp 0.4.0-rc.2 for Windows.
-2. Download `blockchain_module-0.3.4-windows-x86_64.lgx` from the newest
+1. Install Logos Basecamp 0.4.0 for Windows (the official setup).
+2. Download `blockchain_module-0.4.0-windows-x86_64.lgx` from the newest
    [module release](https://github.com/yayguru/logos-blockchain-module/releases) and
-   `blockchain_ui-0.3.5-windows-x86_64.lgx` from the newest [UI release](https://github.com/yayguru/logos-blockchain-ui/releases).
+   `blockchain_ui-0.4.0-windows-x86_64.lgx` from the newest [UI release](https://github.com/yayguru/logos-blockchain-ui/releases).
 3. Basecamp → Package Manager → **Install Local Package** → the module `.lgx` first, then the UI `.lgx`.
    Basecamp says the publisher is not trusted yet: expected, the packages are signed by the maintainer's own key (signer name shown: yayguru)
    (`did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6InRpMUIwVG5nODRHTU5wTThCOXNsZmZUSmdJWVJMWHlsNVppOFBiQ2daMW8ifQ`),
    not by Logos. Choose **Install**; **Trust** is not needed.
 4. Applications → **Blockchain** → *Use an existing config* (existing node) or *Start a new node*.
-5. Updating the module: **Stop Node → Reinstall module → Reinstall UI → Start Node**.
+5. Updating: from UI 0.4.0-windows.1 on, Blockchain app → **Update now** (banner, or Settings › About) installs a
+   newer signed release in one click. By hand: **Stop Node → Reinstall module → Reinstall UI → Start Node**.
 
 Do not install the node from Basecamp's official catalog on Windows: it has no `windows-x86_64` variant
 ("Package does not contain variant for platform windows-x86_64").
