@@ -1,6 +1,7 @@
 # Windows (x86_64) build of blockchain_module — unofficial
 
-Unofficial build, not affiliated with or endorsed by the Logos project.
+Unofficial Windows build, not an official Logos or Basecamp release and not endorsed by the Logos project.
+Maintainer: OPDE.
 It packages the Logos blockchain node as a Logos Basecamp module for Windows 10/11 x64
 (`windows-x86_64` variant), which the official release does not ship yet.
 
@@ -28,7 +29,7 @@ Node (`logos-blockchain` 0.4.0 — testnet v0.4.0, hard fork at epoch 17 — plu
 * C API extras for channels and SDP (`channel_ops.rs`, `sdp_ops.rs`), and a local rapidsnark build patch.
 * Dropped against 0.3.4: the wallet/MMR memory fix and the leadership/epoch changes — both are upstream in 0.4.0.
 
-Module (this repository, branch `windows-x86_64`):
+Module (this repository, branch `windows-0.4.0`):
 
 * `flake.nix`: exposes the `x86_64-windows` cross target; links the prebuilt MinGW node library
   (the upstream Nix node build does not cross-compile to MinGW: rapidsnark/circuits).
@@ -45,7 +46,7 @@ Module (this repository, branch `windows-x86_64`):
   `inscribe_key.json` shape as lxpost), estimates the fee the same way LogosMiner does (exec gas 646 +
   storage, then +12% priority), then funds and submits the signed `ChannelInscribe` transaction. A
   `dry_run` flag estimates and validates without funding or submitting.
-* The Blockchain UI (`blockchain_ui`, branch `windows-x86_64`) adds Inscribe, Channel Withdraw, and SDP
+* The Blockchain UI (`blockchain_ui`, branch `windows-0.4.1`) adds Inscribe, Channel Withdraw, and SDP
   screens. Fee preview and confirmation come before send.
 
 ## Build
@@ -63,18 +64,21 @@ lgx sign result/*.lgx --key yayguru.jwk --name yayguru --url https://github.com/
 ## Install
 
 Step-by-step user guide (download, install, back up keys, mining, stake, updating):
-**[logos-blockchain-ui → WINDOWS.md](https://github.com/yayguru/logos-blockchain-ui/blob/windows-x86_64/WINDOWS.md)**.
+**[logos-blockchain-ui → WINDOWS.md](https://github.com/yayguru/logos-blockchain-ui/blob/windows-0.4.1/WINDOWS.md)**.
 
 Short version:
 
 1. Install Logos Basecamp 0.4.0 for Windows (the official setup).
 2. Download `blockchain_module-0.4.0-windows-x86_64.lgx` from the newest
-   [module release](https://github.com/yayguru/logos-blockchain-module/releases) and
-   `blockchain_ui-0.4.0-windows-x86_64.lgx` from the newest [UI release](https://github.com/yayguru/logos-blockchain-ui/releases).
+   [module release](https://github.com/yayguru/logos-blockchain-module/releases)
+   (current: [v0.4.0-windows.2](https://github.com/yayguru/logos-blockchain-module/releases/tag/v0.4.0-windows.2)) and
+   `blockchain_ui-0.4.1-windows-x86_64.lgx` from the newest [UI release](https://github.com/yayguru/logos-blockchain-ui/releases)
+   (current: [v0.4.1-windows.1](https://github.com/yayguru/logos-blockchain-ui/releases/tag/v0.4.1-windows.1)).
 3. Basecamp → Package Manager → **Install Local Package** → the module `.lgx` first, then the UI `.lgx`.
-   Basecamp says the publisher is not trusted yet: expected, the packages are signed by the maintainer's own key (signer name shown: yayguru)
-   (`did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6InRpMUIwVG5nODRHTU5wTThCOXNsZmZUSmdJWVJMWHlsNVppOFBiQ2daMW8ifQ`),
-   not by Logos. Choose **Install**; **Trust** is not needed.
+   The first time, Basecamp shows **Trust & install** or **Trust & upgrade** for this unofficial package
+   (the signer name shown is "yayguru"). That is expected for **this** build only — it is how the maintainer key is added.
+   Do not Trust a package from anyone else or an unknown signer.
+   After this signer is trusted: **Upgrade**, **Reinstall**, or in the Blockchain app **Settings → About → Update now**.
 4. Applications → **Blockchain** → *Use an existing config* (existing node) or *Start a new node*.
 5. Updating: from UI 0.4.0-windows.1 on, Blockchain app → **Update now** (banner, or Settings › About) installs a
    newer signed release in one click. By hand: **Stop Node → Reinstall module → Reinstall UI → Start Node**.

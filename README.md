@@ -4,11 +4,16 @@ A Logos core module that wraps the [logos-blockchain](https://github.com/logos-b
 
 ## Unofficial Windows build
 
-Branch `windows-x86_64` of this fork builds the module for Logos Basecamp on Windows 10/11 x64.
-Users: download the `.lgx` from the newest [release](https://github.com/yayguru/logos-blockchain-module/releases)
-and follow the **[user guide](https://github.com/yayguru/logos-blockchain-ui/blob/windows-x86_64/WINDOWS.md)**
-(install module first, then the UI). Build details and changes against upstream: [WINDOWS.md](WINDOWS.md).
-Not an official Logos release.
+This fork (default branch `windows-0.4.0`) is an unofficial Windows build of the Logos Blockchain node
+for Logos Basecamp on Windows 10/11 x64. It is not an official Logos or Basecamp release and is not
+endorsed by the Logos project. Maintainer: OPDE.
+
+Users: download `blockchain_module-0.4.0-windows-x86_64.lgx` from the newest
+[release](https://github.com/yayguru/logos-blockchain-module/releases)
+(current: [v0.4.0-windows.2](https://github.com/yayguru/logos-blockchain-module/releases/tag/v0.4.0-windows.2))
+and follow the **[user guide](https://github.com/yayguru/logos-blockchain-ui/blob/windows-0.4.1/WINDOWS.md)**
+(install the module first, then UI [v0.4.1-windows.1](https://github.com/yayguru/logos-blockchain-ui/releases/tag/v0.4.1-windows.1),
+or use the installer zip on that UI release). Build details and changes against upstream: [WINDOWS.md](WINDOWS.md).
 
 ### Build and inspect
 
