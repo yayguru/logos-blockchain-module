@@ -228,14 +228,14 @@
     "logos-blockchain-win": {
       "flake": false,
       "locked": {
-        "lastModified": 1796169600,
-        "narHash": "sha256-WJhq7DT/CdD11lMjUkhtrt7rdOZYVRkxNvcBpfs9+j0=",
+        "lastModified": 1796342400,
+        "narHash": "sha256-E+F41P0zSybUbFf/X2/fdoedAW+ILx3je/jL2jLdPsE=",
         "type": "tarball",
-        "url": "https://github.com/yayguru/logos-blockchain-module/releases/download/v0.4.0-windows.2/logos_blockchain-0.4.0-windows-x86_64-gnu.tar.gz"
+        "url": "https://github.com/yayguru/logos-blockchain-module/releases/download/v0.4.2-windows.1/logos_blockchain-0.4.2-windows-x86_64-gnu.tar.gz"
       },
       "original": {
         "type": "tarball",
-        "url": "https://github.com/yayguru/logos-blockchain-module/releases/download/v0.4.0-windows.2/logos_blockchain-0.4.0-windows-x86_64-gnu.tar.gz"
+        "url": "https://github.com/yayguru/logos-blockchain-module/releases/download/v0.4.2-windows.1/logos_blockchain-0.4.2-windows-x86_64-gnu.tar.gz"
       }
     },
     "logos-capability-module": {
