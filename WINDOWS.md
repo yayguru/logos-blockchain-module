@@ -10,14 +10,14 @@ It packages the Logos blockchain node as a Logos Basecamp module for Windows 10/
 | File | Built by | Notes |
 |---|---|---|
 | `blockchain_module_plugin.dll` | this flake, Nix MinGW cross (`logos-module-builder` / `mkWindowsPkgs`, Qt 6.11.1, GCC 15.2) | same toolchain as Basecamp 0.4.0 for Windows |
-| `logos_blockchain.dll` | `logos-blockchain` 0.4.0 `c-bindings` crate (`logos-blockchain-c`), native MSYS2 MinGW64 + Rust `x86_64-pc-windows-gnu` | C++ runtime and winpthreads linked statically, imports only Windows system DLLs |
+| `logos_blockchain.dll` | `logos-blockchain` 0.4.2 `c-bindings` crate (`logos-blockchain-c`), native MSYS2 MinGW64 + Rust `x86_64-pc-windows-gnu` | C++ runtime and winpthreads linked statically, imports only Windows system DLLs |
 | `libfyaml.dll` | libfyaml 0.9.6, CMake build | |
 
 Basecamp provides Qt, OpenSSL, libstdc++/libgcc/mcfgthread, zstd etc.
 
 ## Changes against upstream
 
-Node (`logos-blockchain` 0.4.0 — testnet v0.4.0, hard fork at epoch 17 — plus the Windows patches of
+Node (`logos-blockchain` 0.4.2 — upstream release 0.4.2: during bootstrap only the local chain and the 16 highest forks keep ledger states in memory, IBD checks blocks with `has_block`, plus the 0.4.0 testnet changes — plus the Windows patches of
 [logos-node-windows](https://github.com/yayguru/logos-node-windows), ported from 0.3.4):
 
 * `tracing/src/logging/local.rs`: the rolling log file's `<prefix>.latest` symlink is not created on Windows.
@@ -27,6 +27,8 @@ Node (`logos-blockchain` 0.4.0 — testnet v0.4.0, hard fork at epoch 17 — plu
 * PoW: claims left unsettled behind the node's own block are re-queued (`requeue_unsettled_claims`, ported to
   the 0.4.0 era schedule).
 * C API extras for channels and SDP (`channel_ops.rs`, `sdp_ops.rs`), and a local rapidsnark build patch.
+* Chain sync fixes (orphan download slot with timeouts, re-queue of failed orphans to another peer, tip poll).
+* C API status queries are bounded (15 s) and `pow_claimable_rewards` always answers, so a stuck node call cannot hang the caller.
 * Dropped against 0.3.4: the wallet/MMR memory fix and the leadership/epoch changes — both are upstream in 0.4.0.
 
 Module (this repository, branch `windows-0.4.0`):
@@ -39,6 +41,7 @@ Module (this repository, branch `windows-0.4.0`):
   * `patches/libfyaml-0.9.6-cxx-atomics.patch`: the 0.9.6 public headers cannot be included from C++
     with g++ (C11 `_Atomic`); C++ now maps them onto `<atomic>`. Headers only.
 * `metadata.json`: Windows runtime files; libfyaml as an external library on Windows only.
+* Every node call runs on a worker thread with a deadline (queries 18 s, actions 120 s). A call that does not return gives an error naming it instead of freezing the module, so the Node tab can no longer go silent for hours.
 * `start()`: a relative `state.base_folder` (and the default `./state`) is resolved against the config
   file's directory, not the process cwd, via `STATE_PATH`. See the note below.
 * Channel inscriptions, channel withdraw, and SDP (declaration / activity / withdrawal, plus status reads)
@@ -69,11 +72,11 @@ Step-by-step user guide (download, install, back up keys, mining, stake, updatin
 Short version:
 
 1. Install Logos Basecamp 0.4.0 for Windows (the official setup).
-2. Download `blockchain_module-0.4.0-windows-x86_64.lgx` from the newest
+2. Download `blockchain_module-0.4.2-windows-x86_64.lgx` from the newest
    [module release](https://github.com/yayguru/logos-blockchain-module/releases)
-   (current: [v0.4.0-windows.2](https://github.com/yayguru/logos-blockchain-module/releases/tag/v0.4.0-windows.2)) and
+   (current: [v0.4.2-windows.1](https://github.com/yayguru/logos-blockchain-module/releases/tag/v0.4.2-windows.1)) and
    `blockchain_ui-0.4.1-windows-x86_64.lgx` from the newest [UI release](https://github.com/yayguru/logos-blockchain-ui/releases)
-   (current: [v0.4.1-windows.1](https://github.com/yayguru/logos-blockchain-ui/releases/tag/v0.4.1-windows.1)).
+   (current: [v0.4.1-windows.2](https://github.com/yayguru/logos-blockchain-ui/releases/tag/v0.4.1-windows.2)).
 3. Basecamp → Package Manager → **Install Local Package** → the module `.lgx` first, then the UI `.lgx`.
    The first time, Basecamp shows **Trust & install** or **Trust & upgrade** for this unofficial package
    (the signer name shown is "yayguru"). That is expected for **this** build only — it is how the maintainer key is added.
@@ -100,6 +103,9 @@ Notes
   rights. Without it the node still works outbound-only.
 
 ## Tested
+
+Module v0.4.2-windows.1 (4 Dec 2026, CET): Windows 10 x64, Basecamp 0.4.0-rc.2, existing node. The exact release `.lgx` was installed with Package Manager → Reinstall (no Trust). Node Online/Following and advancing for 25 min, mining and auto-claim on, no `did not return within` errors, keys unchanged. That node was already at the chain tip, so this did not measure the faster bootstrap on Windows.
+
 
 Windows 10 x64, Basecamp 0.4.0-rc.2 (per-user install, no admin), 14 Nov 2026:
 package installed through Package Manager, node started from the Blockchain app,
