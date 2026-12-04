@@ -2,6 +2,8 @@
 // Replaces the real Rust library at link time during unit tests.
 // Return values are controlled via LogosCMockStore.
 
+#include <chrono>
+#include <thread>
 #include <logos_clib_mock.h>
 #include <logos_blockchain.h>
 #include <cstring>
@@ -498,6 +500,9 @@ StringResult get_transaction(LogosBlockchainNode* node, const TxHash* tx_hash) {
 
 CryptarchiaInfoResult get_cryptarchia_info(LogosBlockchainNode* node) {
     LOGOS_CMOCK_RECORD("get_cryptarchia_info");
+    // Simulates a node call that does not come back (the 17 h silence).
+    if (const int hang_ms = LOGOS_CMOCK_RETURN(int, "get_cryptarchia_info_hang_ms"); hang_ms > 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(hang_ms));
     CryptarchiaInfoResult result;
     memset(&s_fakeCryptarchiaInfo, 0, sizeof(s_fakeCryptarchiaInfo));
     s_fakeCryptarchiaInfo.lib_slot = static_cast<uint64_t>(LOGOS_CMOCK_RETURN(int, "cryptarchia_lib_slot"));

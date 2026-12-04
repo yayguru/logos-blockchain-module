@@ -1926,6 +1926,73 @@ LOGOS_TEST(get_cryptarchia_info_returns_json_on_success) {
     delete module;
 }
 
+// A node call that never comes back must not take the module with it: the
+// caller gets an error at the deadline, other calls keep working, and the
+// stuck method recovers once the node call returns. (Before the fix, one such
+// call froze every later call and every block event for 17 hours.)
+LOGOS_TEST(get_cryptarchia_info_hang_is_bounded_and_does_not_block_other_calls) {
+    auto t = LogosTestContext("blockchain_module");
+    TempDir tmpDir;
+    auto* module = createStartedModule(t, tmpDir);
+    LOGOS_ASSERT_TRUE(module != nullptr);
+    setenv("LOGOS_BLOCKCHAIN_MODULE_QUERY_TIMEOUT_MS", "300", 1);
+
+    t.mockCFunction("get_cryptarchia_info_error").returns(0);
+    t.mockCFunction("cryptarchia_mode").returns(1);
+    t.mockCFunction("get_cryptarchia_info_hang_ms").returns(1500);
+
+    const auto started = std::chrono::steady_clock::now();
+    StdLogosResult first = module->get_cryptarchia_info();
+    const auto waited = std::chrono::steady_clock::now() - started;
+    LOGOS_ASSERT_FALSE(first.success);
+    LOGOS_ASSERT_TRUE(contains(first.error, "did not answer get_cryptarchia_info"));
+    LOGOS_ASSERT_TRUE(waited < std::chrono::milliseconds(1200));
+
+    // Still stuck: fail fast rather than queue another thread behind it.
+    StdLogosResult second = module->get_cryptarchia_info();
+    LOGOS_ASSERT_FALSE(second.success);
+    LOGOS_ASSERT_TRUE(contains(second.error, "has not finished an earlier get_cryptarchia_info"));
+
+    // Other node calls are unaffected.
+    t.mockCFunction("pow_status_error").returns(0);
+    LOGOS_ASSERT_TRUE(module->pow_status().success);
+
+    // Once the stuck call returns, the method works again.
+    t.mockCFunction("get_cryptarchia_info_hang_ms").returns(0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1800));
+    StdLogosResult after = module->get_cryptarchia_info();
+    LOGOS_ASSERT_TRUE(after.success);
+    LOGOS_ASSERT_TRUE(contains(after.value.get<std::string>(), "Online"));
+
+    unsetenv("LOGOS_BLOCKCHAIN_MODULE_QUERY_TIMEOUT_MS");
+    delete module;
+}
+
+// stop() must not free the node under a call that is still running.
+LOGOS_TEST(stop_waits_for_a_running_node_call) {
+    auto t = LogosTestContext("blockchain_module");
+    TempDir tmpDir;
+    auto* module = createStartedModule(t, tmpDir);
+    LOGOS_ASSERT_TRUE(module != nullptr);
+    setenv("LOGOS_BLOCKCHAIN_MODULE_QUERY_TIMEOUT_MS", "200", 1);
+
+    t.mockCFunction("get_cryptarchia_info_error").returns(0);
+    t.mockCFunction("get_cryptarchia_info_hang_ms").returns(800);
+    LOGOS_ASSERT_FALSE(module->get_cryptarchia_info().success);
+
+    t.mockCFunction("shutdown_node").returns(0);
+    const auto started = std::chrono::steady_clock::now();
+    StdLogosResult rc = module->stop();
+    const auto waited = std::chrono::steady_clock::now() - started;
+    LOGOS_ASSERT_TRUE(rc.success);
+    // The stuck call had ~600 ms left; stop waited for it, not the full 10 s.
+    LOGOS_ASSERT_TRUE(waited >= std::chrono::milliseconds(300));
+    LOGOS_ASSERT_TRUE(waited < std::chrono::seconds(5));
+
+    unsetenv("LOGOS_BLOCKCHAIN_MODULE_QUERY_TIMEOUT_MS");
+    delete module;
+}
+
 LOGOS_TEST(get_cryptarchia_info_not_started_mode) {
     auto t = LogosTestContext("blockchain_module");
     TempDir tmpDir;

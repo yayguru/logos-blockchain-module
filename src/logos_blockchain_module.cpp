@@ -4,6 +4,12 @@
 #include "config_paths.h"
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <thread>
 #include <boost/algorithm/hex.hpp>
 #include <boost/algorithm/string/trim.hpp>
 #include <cctype>
@@ -62,6 +68,169 @@ namespace result {
         return err(operation_status::take_message(status));
     }
 } // namespace result
+
+// ---------------------------------------------------------------------------
+// Bounded node calls.
+//
+// The module is a "concurrency: single" universal module: the host runs every
+// method inline on ONE dispatch thread (the Qt main thread of logos_host), and
+// it delivers this module's events (processedBlock, newBlock, libBlock) by
+// queueing them onto that same thread. Every node C-API function is a
+// synchronous `block_on` with no deadline of its own. So one node call that
+// never returns used to freeze the module for good: every later call (the
+// UI's get_cryptarchia_info poll included) timed out as "Call failed", and no
+// block event left the process, while the node itself kept following the
+// chain and answering its own HTTP API. That is the 17-hour "No response from
+// the node" of 4 Dec 2026 (see NODE_SILENCE_17H.md).
+//
+// Every node call now runs on a worker thread and the dispatch thread waits
+// for it with a deadline. Past the deadline the caller gets an error naming
+// the call, the dispatch thread goes back to serving calls and events, and the
+// worker is left to finish on its own; its result is discarded. While one call
+// of a given method is still stuck, further calls of that method fail fast
+// instead of piling up threads behind it. Lifecycle calls (start, stop,
+// shutdown, subscribe_*) are not routed through here: they hold
+// lifecycle_mutex and have their own, longer deadlines in the UI.
+// ---------------------------------------------------------------------------
+namespace node_calls {
+    // LOGOS_BLOCKCHAIN_MODULE_<NAME>_TIMEOUT_MS overrides a deadline (tests).
+    std::chrono::milliseconds limit_from_env(const char* var, std::chrono::milliseconds fallback) {
+        const char* raw = std::getenv(var);
+        if (!raw || !*raw)
+            return fallback;
+        char* end = nullptr;
+        const long long ms = std::strtoll(raw, &end, 10);
+        return (end && *end == '\0' && ms > 0) ? std::chrono::milliseconds(ms) : fallback;
+    }
+
+    // Under the UI's 20 s default call timeout, so the UI gets this module's
+    // own error ("... did not answer within 18 s") instead of a bare
+    // "Call failed".
+    std::chrono::milliseconds query_limit() {
+        return limit_from_env("LOGOS_BLOCKCHAIN_MODULE_QUERY_TIMEOUT_MS", std::chrono::milliseconds(18000));
+    }
+    // Calls that build proofs or submit transactions. Long, but finite.
+    std::chrono::milliseconds action_limit() {
+        return limit_from_env("LOGOS_BLOCKCHAIN_MODULE_ACTION_TIMEOUT_MS", std::chrono::milliseconds(120000));
+    }
+
+    struct Gate {
+        std::mutex mutex;
+        std::condition_variable idle;
+        int in_flight = 0;
+        std::set<std::string> stuck;
+    };
+
+    Gate& gate() {
+        static Gate g;
+        return g;
+    }
+
+    template <typename R>
+    struct Slot {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool done = false;
+        R value{};
+    };
+
+    // Runs `body` on a worker thread; waits at most `limit` for it.
+    // `on_timeout(message)` builds the value returned to the caller when the
+    // deadline passes or the method is still stuck from an earlier call.
+    template <typename R, typename Body, typename OnTimeout>
+    R run(const char* method, std::chrono::milliseconds limit, Body body, OnTimeout on_timeout) {
+        const std::string name(method);
+        Gate& g = gate();
+        {
+            std::lock_guard<std::mutex> lock(g.mutex);
+            if (g.stuck.count(name)) {
+                return on_timeout("The node has not finished an earlier " + name +
+                                  " call yet, so this one was not started. The node itself may still be "
+                                  "following the chain; try again shortly.");
+            }
+            ++g.in_flight;
+        }
+
+        auto slot = std::make_shared<Slot<R>>();
+        try {
+            std::thread([slot, name, body = std::move(body)]() mutable {
+                R value{};
+                try {
+                    value = body();
+                } catch (const std::exception& e) {
+                    fprintf(stderr, "node call %s threw: %s\n", name.c_str(), e.what());
+                } catch (...) {
+                    fprintf(stderr, "node call %s threw an unknown exception\n", name.c_str());
+                }
+                {
+                    std::lock_guard<std::mutex> lock(slot->mutex);
+                    slot->value = std::move(value);
+                    slot->done = true;
+                }
+                slot->cv.notify_all();
+                Gate& g = gate();
+                {
+                    std::lock_guard<std::mutex> lock(g.mutex);
+                    --g.in_flight;
+                    if (g.stuck.erase(name))
+                        fprintf(stderr, "node call %s finished after its deadline; its result was discarded\n",
+                                name.c_str());
+                }
+                g.idle.notify_all();
+            }).detach();
+        } catch (const std::exception& e) {
+            {
+                std::lock_guard<std::mutex> lock(g.mutex);
+                --g.in_flight;
+            }
+            g.idle.notify_all();
+            return on_timeout("Could not start a worker for " + name + ": " + e.what());
+        }
+
+        {
+            std::unique_lock<std::mutex> lock(slot->mutex);
+            if (slot->cv.wait_for(lock, limit, [&] { return slot->done; }))
+                return std::move(slot->value);
+        }
+        // Lock order: gate, then slot. The worker never holds both, so a call
+        // that finished between the wait and here is seen as done and nothing
+        // is left marked stuck.
+        {
+            std::lock_guard<std::mutex> gate_lock(g.mutex);
+            std::lock_guard<std::mutex> slot_lock(slot->mutex);
+            if (slot->done)
+                return std::move(slot->value);
+            g.stuck.insert(name);
+        }
+        const long long ms = static_cast<long long>(limit.count());
+        const std::string took = ms % 1000 == 0 ? std::to_string(ms / 1000) + " s" : std::to_string(ms) + " ms";
+        fprintf(stderr, "node call %s did not return within %s; answering with an error, the call keeps running\n",
+                name.c_str(), took.c_str());
+        return on_timeout("The node did not answer " + name + " within " + took +
+                          ". The node itself may still be following the chain; the call keeps running "
+                          "in the background.");
+    }
+
+    template <typename Body>
+    StdLogosResult call(const char* method, std::chrono::milliseconds limit, Body body) {
+        return run<StdLogosResult>(method, limit, std::move(body),
+                                   [](std::string message) { return result::err(std::move(message)); });
+    }
+
+    // Waits up to `limit` for every node call to return. Used before the node
+    // is freed so a worker never touches a node that is gone.
+    bool wait_idle(std::chrono::milliseconds limit) {
+        Gate& g = gate();
+        std::unique_lock<std::mutex> lock(g.mutex);
+        return g.idle.wait_for(lock, limit, [&] { return g.in_flight == 0; });
+    }
+
+    int in_flight() {
+        Gate& g = gate();
+        std::lock_guard<std::mutex> lock(g.mutex);
+        return g.in_flight;
+    }
+} // namespace node_calls
 
 namespace stream {
     // Subscribes unless already subscribed. The flag is set first so two callers can't both subscribe.
@@ -596,6 +765,9 @@ LogosBlockchainModule::LogosBlockchainModule() {
 
 LogosBlockchainModule::~LogosBlockchainModule() {
     autostart_cancel = true;
+    // Node calls left running past their deadline still point at this object.
+    if (!node_calls::wait_idle(std::chrono::seconds(5)))
+        fprintf(stderr, "~LogosBlockchainModule: %d node call(s) still running\n", node_calls::in_flight());
     if (autostart_thread.joinable()) {
         autostart_thread.join();
     }
@@ -840,12 +1012,25 @@ StdLogosResult LogosBlockchainModule::stop_node() {
 
     s_instance = nullptr;
 
-    OperationStatus status = shutdown_node(node);
+    // Node calls run on worker threads (see node_calls). New ones see no node
+    // from here on; give the ones already running a moment to return before
+    // the node is freed under them. A call that is truly stuck is normally
+    // released by the shutdown itself, which closes the services it waits on.
+    LogosBlockchainNode* const stopping = node;
+    node = nullptr;
+    if (!node_calls::wait_idle(std::chrono::seconds(10))) {
+        fprintf(stderr, "stop: %d node call(s) still running; shutting the node down anyway\n",
+                node_calls::in_flight());
+    }
+
+    OperationStatus status = shutdown_node(stopping);
     if (!is_ok(&status)) {
         fprintf(stderr, "Could not stop the node: %s\n", operation_status::take_message(status).c_str());
     }
+    if (!node_calls::wait_idle(std::chrono::seconds(5))) {
+        fprintf(stderr, "stop: %d node call(s) outlived the node shutdown\n", node_calls::in_flight());
+    }
 
-    node = nullptr;
     node_config_path.clear();
     node_deployment_path.clear();
     is_new_blocks_subscribed = false;
@@ -1699,22 +1884,24 @@ StdLogosResult LogosBlockchainModule::get_peer_id(const std::string& config_path
 // Wallet
 
 StdLogosResult LogosBlockchainModule::wallet_get_balance(const std::string& address_hex) const {
-    fprintf(stderr, "wallet_get_balance: address_hex=%s\n", address_hex.c_str());
-    if (!node) {
-        return result::err("The node is not running.");
-    }
+    return node_calls::call("wallet_get_balance", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        fprintf(stderr, "wallet_get_balance: address_hex=%s\n", address_hex.c_str());
+        if (!node) {
+            return result::err("The node is not running.");
+        }
 
-    const std::vector<uint8_t> bytes = parse_address_hex(address_hex);
-    if (bytes.empty() || static_cast<int>(bytes.size()) != ADDRESS_BYTES) {
-        return result::err("Address must be 64 hex characters (32 bytes).");
-    }
+        const std::vector<uint8_t> bytes = parse_address_hex(address_hex);
+        if (bytes.empty() || static_cast<int>(bytes.size()) != ADDRESS_BYTES) {
+            return result::err("Address must be 64 hex characters (32 bytes).");
+        }
 
-    auto [value, error] = get_balance(node, bytes.data(), nullptr);
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
+        auto [value, error] = get_balance(node, bytes.data(), nullptr);
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
 
-    return result::ok(std::to_string(value));
+        return result::ok(std::to_string(value));
+    });
 }
 
 StdLogosResult LogosBlockchainModule::wallet_transfer_funds(
@@ -1724,197 +1911,207 @@ StdLogosResult LogosBlockchainModule::wallet_transfer_funds(
     const std::string& amount,
     const std::string& optional_tip_hex
 ) const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
-
-    std::string amount_trimmed = amount;
-    boost::algorithm::trim(amount_trimmed);
-    uint64_t amount_val = 0;
-    auto [ptr, ec] = std::from_chars(amount_trimmed.data(), amount_trimmed.data() + amount_trimmed.size(), amount_val);
-    if (ec != std::errc{} || ptr != amount_trimmed.data() + amount_trimmed.size() || amount_trimmed.empty()) {
-        return result::err("Invalid amount (positive integer required).");
-    }
-
-    const std::vector<uint8_t> change_bytes = parse_address_hex(change_public_key);
-    if (change_bytes.empty() || static_cast<int>(change_bytes.size()) != ADDRESS_BYTES) {
-        return result::err("Invalid change_public_key (64 hex characters required).");
-    }
-    const std::vector<uint8_t> recipient_bytes = parse_address_hex(recipient_address);
-    if (recipient_bytes.empty() || static_cast<int>(recipient_bytes.size()) != ADDRESS_BYTES) {
-        return result::err("Invalid recipient_address (64 hex characters required).");
-    }
-    if (sender_addresses.empty()) {
-        return result::err("At least one sender address is required.");
-    }
-    std::vector<std::vector<uint8_t>> funding_bytes;
-    for (const std::string& hex : sender_addresses) {
-        std::vector<uint8_t> b = parse_address_hex(hex);
-        if (b.empty() || static_cast<int>(b.size()) != ADDRESS_BYTES) {
-            return result::err("Invalid sender address (64 hex characters required).");
+    return node_calls::call("wallet_transfer_funds", node_calls::action_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
         }
-        funding_bytes.push_back(std::move(b));
-    }
-    std::vector<const uint8_t*> funding_ptrs;
-    for (const auto& b : funding_bytes)
-        funding_ptrs.push_back(b.data());
 
-    std::vector<uint8_t> tip_bytes;
-    const HeaderId* optional_tip = nullptr;
-    if (!optional_tip_hex.empty()) {
-        tip_bytes = parse_address_hex(optional_tip_hex);
-        if (tip_bytes.empty() || static_cast<int>(tip_bytes.size()) != ADDRESS_BYTES) {
-            return result::err("Invalid optional tip (64 hex characters or empty).");
+        std::string amount_trimmed = amount;
+        boost::algorithm::trim(amount_trimmed);
+        uint64_t amount_val = 0;
+        auto [ptr, ec] = std::from_chars(amount_trimmed.data(), amount_trimmed.data() + amount_trimmed.size(), amount_val);
+        if (ec != std::errc{} || ptr != amount_trimmed.data() + amount_trimmed.size() || amount_trimmed.empty()) {
+            return result::err("Invalid amount (positive integer required).");
         }
-        optional_tip = reinterpret_cast<const HeaderId*>(tip_bytes.data());
-    }
 
-    TransferFundsArguments args{};
-    args.optional_tip = optional_tip;
-    args.change_public_key = change_bytes.data();
-    args.funding_public_keys = funding_ptrs.data();
-    args.funding_public_keys_len = funding_ptrs.size();
-    args.recipient_public_key = recipient_bytes.data();
-    args.amount = amount_val;
+        const std::vector<uint8_t> change_bytes = parse_address_hex(change_public_key);
+        if (change_bytes.empty() || static_cast<int>(change_bytes.size()) != ADDRESS_BYTES) {
+            return result::err("Invalid change_public_key (64 hex characters required).");
+        }
+        const std::vector<uint8_t> recipient_bytes = parse_address_hex(recipient_address);
+        if (recipient_bytes.empty() || static_cast<int>(recipient_bytes.size()) != ADDRESS_BYTES) {
+            return result::err("Invalid recipient_address (64 hex characters required).");
+        }
+        if (sender_addresses.empty()) {
+            return result::err("At least one sender address is required.");
+        }
+        std::vector<std::vector<uint8_t>> funding_bytes;
+        for (const std::string& hex : sender_addresses) {
+            std::vector<uint8_t> b = parse_address_hex(hex);
+            if (b.empty() || static_cast<int>(b.size()) != ADDRESS_BYTES) {
+                return result::err("Invalid sender address (64 hex characters required).");
+            }
+            funding_bytes.push_back(std::move(b));
+        }
+        std::vector<const uint8_t*> funding_ptrs;
+        for (const auto& b : funding_bytes)
+            funding_ptrs.push_back(b.data());
 
-    auto [value, error] = transfer_funds(node, &args);
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
-    return result::ok(bytes_to_hex(reinterpret_cast<const uint8_t*>(&value), ADDRESS_BYTES));
+        std::vector<uint8_t> tip_bytes;
+        const HeaderId* optional_tip = nullptr;
+        if (!optional_tip_hex.empty()) {
+            tip_bytes = parse_address_hex(optional_tip_hex);
+            if (tip_bytes.empty() || static_cast<int>(tip_bytes.size()) != ADDRESS_BYTES) {
+                return result::err("Invalid optional tip (64 hex characters or empty).");
+            }
+            optional_tip = reinterpret_cast<const HeaderId*>(tip_bytes.data());
+        }
+
+        TransferFundsArguments args{};
+        args.optional_tip = optional_tip;
+        args.change_public_key = change_bytes.data();
+        args.funding_public_keys = funding_ptrs.data();
+        args.funding_public_keys_len = funding_ptrs.size();
+        args.recipient_public_key = recipient_bytes.data();
+        args.amount = amount_val;
+
+        auto [value, error] = transfer_funds(node, &args);
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
+        return result::ok(bytes_to_hex(reinterpret_cast<const uint8_t*>(&value), ADDRESS_BYTES));
+    });
 }
 
 StdLogosResult LogosBlockchainModule::wallet_get_known_addresses() const {
-    if (!node) {
-        fprintf(stderr, "Could not execute the operation: The node is not running.\n");
-        return result::err("The node is not running.");
-    }
-    auto [value, error] = get_known_addresses(node);
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
-    std::vector<std::string> out;
-    for (size_t i = 0; i < value.len; ++i) {
-        // ReSharper disable once CppTooWideScope
-        const uint8_t* ptr = value.addresses[i];
-        if (ptr) {
-            out.push_back(bytes_to_hex(ptr, ADDRESS_BYTES));
+    return node_calls::call("wallet_get_known_addresses", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            fprintf(stderr, "Could not execute the operation: The node is not running.\n");
+            return result::err("The node is not running.");
         }
-    }
-    OperationStatus free_status = free_known_addresses(value);
-    if (!is_ok(&free_status)) {
-        fprintf(stderr, "Failed to free known addresses: %s\n", operation_status::take_message(free_status).c_str());
-    }
-    fprintf(
-        stderr,
-        "blockchain lib: known addresses, count=%zu sample:%s\n",
-        out.size(),
-        out.empty() ? "(none)" : out.front().c_str()
-    );
-    return result::ok(std::move(out));
+        auto [value, error] = get_known_addresses(node);
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
+        std::vector<std::string> out;
+        for (size_t i = 0; i < value.len; ++i) {
+            // ReSharper disable once CppTooWideScope
+            const uint8_t* ptr = value.addresses[i];
+            if (ptr) {
+                out.push_back(bytes_to_hex(ptr, ADDRESS_BYTES));
+            }
+        }
+        OperationStatus free_status = free_known_addresses(value);
+        if (!is_ok(&free_status)) {
+            fprintf(stderr, "Failed to free known addresses: %s\n", operation_status::take_message(free_status).c_str());
+        }
+        fprintf(
+            stderr,
+            "blockchain lib: known addresses, count=%zu sample:%s\n",
+            out.size(),
+            out.empty() ? "(none)" : out.front().c_str()
+        );
+        return result::ok(std::move(out));
+    });
 }
 
 StdLogosResult LogosBlockchainModule::wallet_get_notes(
     const std::string& wallet_address_hex,
     const std::string& optional_tip_hex
 ) const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
-
-    const std::vector<uint8_t> address_bytes = parse_address_hex(wallet_address_hex);
-    if (address_bytes.empty() || static_cast<int>(address_bytes.size()) != ADDRESS_BYTES) {
-        return result::err("Invalid wallet address (64 hex characters required).");
-    }
-
-    std::vector<uint8_t> tip_bytes;
-    const HeaderId* optional_tip = nullptr;
-    if (!optional_tip_hex.empty()) {
-        tip_bytes = parse_address_hex(optional_tip_hex);
-        if (tip_bytes.empty() || static_cast<int>(tip_bytes.size()) != ADDRESS_BYTES) {
-            return result::err("Invalid optional tip (64 hex characters or empty).");
+    return node_calls::call("wallet_get_notes", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
         }
-        optional_tip = reinterpret_cast<const HeaderId*>(tip_bytes.data());
-    }
 
-    auto [value, error] = get_wallet_notes(node, address_bytes.data(), optional_tip);
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
+        const std::vector<uint8_t> address_bytes = parse_address_hex(wallet_address_hex);
+        if (address_bytes.empty() || static_cast<int>(address_bytes.size()) != ADDRESS_BYTES) {
+            return result::err("Invalid wallet address (64 hex characters required).");
+        }
 
-    json obj;
-    obj["tip"] = bytes_to_hex(value.tip, TX_HASH_BYTES);
-    json notes = json::array();
-    for (size_t i = 0; i < value.len; ++i) {
-        const auto& [note_id, note_value] = value.notes[i];
-        json n;
-        n["id"] = bytes_to_hex(note_id, TX_HASH_BYTES);
-        // Value is u64; serialized as a string to avoid JSON number precision loss.
-        n["value"] = std::to_string(note_value);
-        notes.push_back(std::move(n));
-    }
-    obj["notes"] = std::move(notes);
+        std::vector<uint8_t> tip_bytes;
+        const HeaderId* optional_tip = nullptr;
+        if (!optional_tip_hex.empty()) {
+            tip_bytes = parse_address_hex(optional_tip_hex);
+            if (tip_bytes.empty() || static_cast<int>(tip_bytes.size()) != ADDRESS_BYTES) {
+                return result::err("Invalid optional tip (64 hex characters or empty).");
+            }
+            optional_tip = reinterpret_cast<const HeaderId*>(tip_bytes.data());
+        }
 
-    OperationStatus free_status = free_wallet_notes(value);
-    if (!is_ok(&free_status)) {
-        fprintf(stderr, "Failed to free wallet notes: %s\n", operation_status::take_message(free_status).c_str());
-    }
-    return result::ok(obj.dump());
+        auto [value, error] = get_wallet_notes(node, address_bytes.data(), optional_tip);
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
+
+        json obj;
+        obj["tip"] = bytes_to_hex(value.tip, TX_HASH_BYTES);
+        json notes = json::array();
+        for (size_t i = 0; i < value.len; ++i) {
+            const auto& [note_id, note_value] = value.notes[i];
+            json n;
+            n["id"] = bytes_to_hex(note_id, TX_HASH_BYTES);
+            // Value is u64; serialized as a string to avoid JSON number precision loss.
+            n["value"] = std::to_string(note_value);
+            notes.push_back(std::move(n));
+        }
+        obj["notes"] = std::move(notes);
+
+        OperationStatus free_status = free_wallet_notes(value);
+        if (!is_ok(&free_status)) {
+            fprintf(stderr, "Failed to free wallet notes: %s\n", operation_status::take_message(free_status).c_str());
+        }
+        return result::ok(obj.dump());
+    });
 }
 
 StdLogosResult LogosBlockchainModule::wallet_get_leader_aged_notes(const std::string& optional_tip_hex) const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
-
-    std::vector<uint8_t> tip_bytes;
-    const HeaderId* optional_tip = nullptr;
-    if (!optional_tip_hex.empty()) {
-        tip_bytes = parse_address_hex(optional_tip_hex);
-        if (tip_bytes.empty() || static_cast<int>(tip_bytes.size()) != ADDRESS_BYTES) {
-            return result::err("Invalid optional tip (64 hex characters or empty).");
+    return node_calls::call("wallet_get_leader_aged_notes", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
         }
-        optional_tip = reinterpret_cast<const HeaderId*>(tip_bytes.data());
-    }
 
-    auto [value, error] = get_leader_aged_notes(node, optional_tip);
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
+        std::vector<uint8_t> tip_bytes;
+        const HeaderId* optional_tip = nullptr;
+        if (!optional_tip_hex.empty()) {
+            tip_bytes = parse_address_hex(optional_tip_hex);
+            if (tip_bytes.empty() || static_cast<int>(tip_bytes.size()) != ADDRESS_BYTES) {
+                return result::err("Invalid optional tip (64 hex characters or empty).");
+            }
+            optional_tip = reinterpret_cast<const HeaderId*>(tip_bytes.data());
+        }
 
-    json obj;
-    obj["tip"] = bytes_to_hex(value.tip, TX_HASH_BYTES);
-    json notes = json::array();
-    for (size_t i = 0; i < value.len; ++i) {
-        const auto& [note_id, note_value, public_key] = value.notes[i];
-        json n;
-        n["id"] = bytes_to_hex(note_id, TX_HASH_BYTES);
-        // Value is u64; serialized as a string to avoid JSON number precision loss.
-        n["value"] = std::to_string(note_value);
-        n["public_key"] = bytes_to_hex(public_key, ADDRESS_BYTES);
-        notes.push_back(std::move(n));
-    }
-    obj["notes"] = std::move(notes);
-    obj["total_value"] = std::to_string(value.total_value);
+        auto [value, error] = get_leader_aged_notes(node, optional_tip);
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
 
-    OperationStatus free_status = free_leader_aged_notes(value);
-    if (!is_ok(&free_status)) {
-        fprintf(stderr, "Failed to free leader aged notes: %s\n", operation_status::take_message(free_status).c_str());
-    }
-    return result::ok(obj.dump());
+        json obj;
+        obj["tip"] = bytes_to_hex(value.tip, TX_HASH_BYTES);
+        json notes = json::array();
+        for (size_t i = 0; i < value.len; ++i) {
+            const auto& [note_id, note_value, public_key] = value.notes[i];
+            json n;
+            n["id"] = bytes_to_hex(note_id, TX_HASH_BYTES);
+            // Value is u64; serialized as a string to avoid JSON number precision loss.
+            n["value"] = std::to_string(note_value);
+            n["public_key"] = bytes_to_hex(public_key, ADDRESS_BYTES);
+            notes.push_back(std::move(n));
+        }
+        obj["notes"] = std::move(notes);
+        obj["total_value"] = std::to_string(value.total_value);
+
+        OperationStatus free_status = free_leader_aged_notes(value);
+        if (!is_ok(&free_status)) {
+            fprintf(stderr, "Failed to free leader aged notes: %s\n", operation_status::take_message(free_status).c_str());
+        }
+        return result::ok(obj.dump());
+    });
 }
 
 StdLogosResult LogosBlockchainModule::leader_claim() const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
+    return node_calls::call("leader_claim", node_calls::action_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
 
-    auto [value, error] = ::leader_claim(node);
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
+        auto [value, error] = ::leader_claim(node);
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
 
-    return result::ok(bytes_to_hex(reinterpret_cast<const uint8_t*>(&value), TX_HASH_BYTES));
+        return result::ok(bytes_to_hex(reinterpret_cast<const uint8_t*>(&value), TX_HASH_BYTES));
+    });
 }
 
 // Channel
@@ -1926,59 +2123,61 @@ StdLogosResult LogosBlockchainModule::channel_deposit(
     const std::string& metadata_hex,
     const std::string& optional_tip_hex
 ) const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
-
-    std::string amount_trimmed = amount;
-    boost::algorithm::trim(amount_trimmed);
-    uint64_t amount_val = 0;
-    auto [ptr, ec] = std::from_chars(amount_trimmed.data(), amount_trimmed.data() + amount_trimmed.size(), amount_val);
-    if (ec != std::errc{} || ptr != amount_trimmed.data() + amount_trimmed.size() || amount_trimmed.empty()) {
-        return result::err("Invalid amount (positive integer required).");
-    }
-    if (amount_val == 0) {
-        return result::err("Invalid amount (must be greater than zero).");
-    }
-
-    const std::vector<uint8_t> channel_bytes = parse_address_hex(channel_id_hex);
-    if (channel_bytes.empty() || static_cast<int>(channel_bytes.size()) != ADDRESS_BYTES) {
-        return result::err("Invalid channel_id (64 hex characters required).");
-    }
-
-    const std::vector<uint8_t> funding_bytes = parse_address_hex(funding_public_key_hex);
-    if (funding_bytes.empty() || static_cast<int>(funding_bytes.size()) != ADDRESS_BYTES) {
-        return result::err("Invalid funding_public_key (64 hex characters required).");
-    }
-
-    std::vector<uint8_t> metadata_bytes;
-    if (!metadata_hex.empty() && !parse_hex_bytes(metadata_hex, metadata_bytes)) {
-        return result::err("Invalid metadata (even-length hex string required).");
-    }
-
-    std::vector<uint8_t> tip_bytes;
-    const HeaderId* optional_tip = nullptr;
-    if (!optional_tip_hex.empty()) {
-        tip_bytes = parse_address_hex(optional_tip_hex);
-        if (tip_bytes.empty() || static_cast<int>(tip_bytes.size()) != ADDRESS_BYTES) {
-            return result::err("Invalid optional tip (64 hex characters or empty).");
+    return node_calls::call("channel_deposit", node_calls::action_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
         }
-        optional_tip = reinterpret_cast<const HeaderId*>(tip_bytes.data());
-    }
 
-    ChannelDepositArguments args{};
-    args.optional_tip = optional_tip;
-    args.channel_id = channel_bytes.data();
-    args.funding_public_key = funding_bytes.data();
-    args.amount = amount_val;
-    args.metadata = metadata_bytes.empty() ? nullptr : metadata_bytes.data();
-    args.metadata_len = metadata_bytes.size();
+        std::string amount_trimmed = amount;
+        boost::algorithm::trim(amount_trimmed);
+        uint64_t amount_val = 0;
+        auto [ptr, ec] = std::from_chars(amount_trimmed.data(), amount_trimmed.data() + amount_trimmed.size(), amount_val);
+        if (ec != std::errc{} || ptr != amount_trimmed.data() + amount_trimmed.size() || amount_trimmed.empty()) {
+            return result::err("Invalid amount (positive integer required).");
+        }
+        if (amount_val == 0) {
+            return result::err("Invalid amount (must be greater than zero).");
+        }
 
-    auto [value, error] = ::channel_deposit(node, &args);
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
-    return result::ok(bytes_to_hex(reinterpret_cast<const uint8_t*>(&value), ADDRESS_BYTES));
+        const std::vector<uint8_t> channel_bytes = parse_address_hex(channel_id_hex);
+        if (channel_bytes.empty() || static_cast<int>(channel_bytes.size()) != ADDRESS_BYTES) {
+            return result::err("Invalid channel_id (64 hex characters required).");
+        }
+
+        const std::vector<uint8_t> funding_bytes = parse_address_hex(funding_public_key_hex);
+        if (funding_bytes.empty() || static_cast<int>(funding_bytes.size()) != ADDRESS_BYTES) {
+            return result::err("Invalid funding_public_key (64 hex characters required).");
+        }
+
+        std::vector<uint8_t> metadata_bytes;
+        if (!metadata_hex.empty() && !parse_hex_bytes(metadata_hex, metadata_bytes)) {
+            return result::err("Invalid metadata (even-length hex string required).");
+        }
+
+        std::vector<uint8_t> tip_bytes;
+        const HeaderId* optional_tip = nullptr;
+        if (!optional_tip_hex.empty()) {
+            tip_bytes = parse_address_hex(optional_tip_hex);
+            if (tip_bytes.empty() || static_cast<int>(tip_bytes.size()) != ADDRESS_BYTES) {
+                return result::err("Invalid optional tip (64 hex characters or empty).");
+            }
+            optional_tip = reinterpret_cast<const HeaderId*>(tip_bytes.data());
+        }
+
+        ChannelDepositArguments args{};
+        args.optional_tip = optional_tip;
+        args.channel_id = channel_bytes.data();
+        args.funding_public_key = funding_bytes.data();
+        args.amount = amount_val;
+        args.metadata = metadata_bytes.empty() ? nullptr : metadata_bytes.data();
+        args.metadata_len = metadata_bytes.size();
+
+        auto [value, error] = ::channel_deposit(node, &args);
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
+        return result::ok(bytes_to_hex(reinterpret_cast<const uint8_t*>(&value), ADDRESS_BYTES));
+    });
 }
 
 StdLogosResult LogosBlockchainModule::channel_deposit_with_notes(
@@ -1990,116 +2189,120 @@ StdLogosResult LogosBlockchainModule::channel_deposit_with_notes(
     const std::string& max_tx_fee,
     const std::string& optional_tip_hex
 ) const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
-
-    const std::vector<uint8_t> channel_bytes = parse_address_hex(channel_id_hex);
-    if (channel_bytes.empty() || static_cast<int>(channel_bytes.size()) != ADDRESS_BYTES) {
-        return result::err("Invalid channel_id (64 hex characters required).");
-    }
-
-    if (input_note_id_hexes.empty()) {
-        return result::err("At least one input note is required.");
-    }
-    // Note IDs are 32-byte values stored contiguously so the buffer can be passed
-    // as a `NoteId` (uint8_t[32]) array.
-    std::vector<uint8_t> note_ids_flat;
-    note_ids_flat.reserve(input_note_id_hexes.size() * ADDRESS_BYTES);
-    for (const std::string& hex : input_note_id_hexes) {
-        const std::vector<uint8_t> b = parse_address_hex(hex);
-        if (b.empty() || static_cast<int>(b.size()) != ADDRESS_BYTES) {
-            return result::err("Invalid input note id (64 hex characters required).");
+    return node_calls::call("channel_deposit_with_notes", node_calls::action_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
         }
-        note_ids_flat.insert(note_ids_flat.end(), b.begin(), b.end());
-    }
 
-    const std::vector<uint8_t> change_bytes = parse_address_hex(change_public_key_hex);
-    if (change_bytes.empty() || static_cast<int>(change_bytes.size()) != ADDRESS_BYTES) {
-        return result::err("Invalid change_public_key (64 hex characters required).");
-    }
-
-    if (funding_public_key_hexes.empty()) {
-        return result::err("At least one funding public key is required.");
-    }
-    std::vector<std::vector<uint8_t>> funding_bytes;
-    for (const std::string& hex : funding_public_key_hexes) {
-        std::vector<uint8_t> b = parse_address_hex(hex);
-        if (b.empty() || static_cast<int>(b.size()) != ADDRESS_BYTES) {
-            return result::err("Invalid funding public key (64 hex characters required).");
+        const std::vector<uint8_t> channel_bytes = parse_address_hex(channel_id_hex);
+        if (channel_bytes.empty() || static_cast<int>(channel_bytes.size()) != ADDRESS_BYTES) {
+            return result::err("Invalid channel_id (64 hex characters required).");
         }
-        funding_bytes.push_back(std::move(b));
-    }
-    std::vector<const uint8_t*> funding_ptrs;
-    funding_ptrs.reserve(funding_bytes.size());
-    for (const auto& b : funding_bytes)
-        funding_ptrs.push_back(b.data());
 
-    std::string fee_trimmed = max_tx_fee;
-    boost::algorithm::trim(fee_trimmed);
-    uint64_t max_tx_fee_val = 0;
-    auto [ptr, ec] = std::from_chars(fee_trimmed.data(), fee_trimmed.data() + fee_trimmed.size(), max_tx_fee_val);
-    if (ec != std::errc{} || ptr != fee_trimmed.data() + fee_trimmed.size() || fee_trimmed.empty()) {
-        return result::err("Invalid max_tx_fee (non-negative integer required).");
-    }
-
-    std::vector<uint8_t> metadata_bytes;
-    if (!metadata_hex.empty() && !parse_hex_bytes(metadata_hex, metadata_bytes)) {
-        return result::err("Invalid metadata (even-length hex string required).");
-    }
-
-    std::vector<uint8_t> tip_bytes;
-    const HeaderId* optional_tip = nullptr;
-    if (!optional_tip_hex.empty()) {
-        tip_bytes = parse_address_hex(optional_tip_hex);
-        if (tip_bytes.empty() || static_cast<int>(tip_bytes.size()) != ADDRESS_BYTES) {
-            return result::err("Invalid optional tip (64 hex characters or empty).");
+        if (input_note_id_hexes.empty()) {
+            return result::err("At least one input note is required.");
         }
-        optional_tip = reinterpret_cast<const HeaderId*>(tip_bytes.data());
-    }
+        // Note IDs are 32-byte values stored contiguously so the buffer can be passed
+        // as a `NoteId` (uint8_t[32]) array.
+        std::vector<uint8_t> note_ids_flat;
+        note_ids_flat.reserve(input_note_id_hexes.size() * ADDRESS_BYTES);
+        for (const std::string& hex : input_note_id_hexes) {
+            const std::vector<uint8_t> b = parse_address_hex(hex);
+            if (b.empty() || static_cast<int>(b.size()) != ADDRESS_BYTES) {
+                return result::err("Invalid input note id (64 hex characters required).");
+            }
+            note_ids_flat.insert(note_ids_flat.end(), b.begin(), b.end());
+        }
 
-    ChannelDepositWithNotesArguments args{};
-    args.optional_tip = optional_tip;
-    args.channel_id = channel_bytes.data();
-    args.input_note_ids = reinterpret_cast<const NoteId*>(note_ids_flat.data());
-    args.input_note_ids_len = input_note_id_hexes.size();
-    args.metadata = metadata_bytes.empty() ? nullptr : metadata_bytes.data();
-    args.metadata_len = metadata_bytes.size();
-    args.change_public_key = change_bytes.data();
-    args.funding_public_keys = funding_ptrs.data();
-    args.funding_public_keys_len = funding_ptrs.size();
-    args.max_tx_fee = max_tx_fee_val;
+        const std::vector<uint8_t> change_bytes = parse_address_hex(change_public_key_hex);
+        if (change_bytes.empty() || static_cast<int>(change_bytes.size()) != ADDRESS_BYTES) {
+            return result::err("Invalid change_public_key (64 hex characters required).");
+        }
 
-    auto [value, error] = ::channel_deposit_with_notes(node, &args);
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
-    return result::ok(bytes_to_hex(reinterpret_cast<const uint8_t*>(&value), ADDRESS_BYTES));
+        if (funding_public_key_hexes.empty()) {
+            return result::err("At least one funding public key is required.");
+        }
+        std::vector<std::vector<uint8_t>> funding_bytes;
+        for (const std::string& hex : funding_public_key_hexes) {
+            std::vector<uint8_t> b = parse_address_hex(hex);
+            if (b.empty() || static_cast<int>(b.size()) != ADDRESS_BYTES) {
+                return result::err("Invalid funding public key (64 hex characters required).");
+            }
+            funding_bytes.push_back(std::move(b));
+        }
+        std::vector<const uint8_t*> funding_ptrs;
+        funding_ptrs.reserve(funding_bytes.size());
+        for (const auto& b : funding_bytes)
+            funding_ptrs.push_back(b.data());
+
+        std::string fee_trimmed = max_tx_fee;
+        boost::algorithm::trim(fee_trimmed);
+        uint64_t max_tx_fee_val = 0;
+        auto [ptr, ec] = std::from_chars(fee_trimmed.data(), fee_trimmed.data() + fee_trimmed.size(), max_tx_fee_val);
+        if (ec != std::errc{} || ptr != fee_trimmed.data() + fee_trimmed.size() || fee_trimmed.empty()) {
+            return result::err("Invalid max_tx_fee (non-negative integer required).");
+        }
+
+        std::vector<uint8_t> metadata_bytes;
+        if (!metadata_hex.empty() && !parse_hex_bytes(metadata_hex, metadata_bytes)) {
+            return result::err("Invalid metadata (even-length hex string required).");
+        }
+
+        std::vector<uint8_t> tip_bytes;
+        const HeaderId* optional_tip = nullptr;
+        if (!optional_tip_hex.empty()) {
+            tip_bytes = parse_address_hex(optional_tip_hex);
+            if (tip_bytes.empty() || static_cast<int>(tip_bytes.size()) != ADDRESS_BYTES) {
+                return result::err("Invalid optional tip (64 hex characters or empty).");
+            }
+            optional_tip = reinterpret_cast<const HeaderId*>(tip_bytes.data());
+        }
+
+        ChannelDepositWithNotesArguments args{};
+        args.optional_tip = optional_tip;
+        args.channel_id = channel_bytes.data();
+        args.input_note_ids = reinterpret_cast<const NoteId*>(note_ids_flat.data());
+        args.input_note_ids_len = input_note_id_hexes.size();
+        args.metadata = metadata_bytes.empty() ? nullptr : metadata_bytes.data();
+        args.metadata_len = metadata_bytes.size();
+        args.change_public_key = change_bytes.data();
+        args.funding_public_keys = funding_ptrs.data();
+        args.funding_public_keys_len = funding_ptrs.size();
+        args.max_tx_fee = max_tx_fee_val;
+
+        auto [value, error] = ::channel_deposit_with_notes(node, &args);
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
+        return result::ok(bytes_to_hex(reinterpret_cast<const uint8_t*>(&value), ADDRESS_BYTES));
+    });
 }
 
 StdLogosResult LogosBlockchainModule::get_channel_state(const std::string& channel_id_hex) const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
+    return node_calls::call("get_channel_state", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
 
-    const std::vector<uint8_t> bytes = parse_address_hex(channel_id_hex);
-    if (bytes.empty() || static_cast<int>(bytes.size()) != ADDRESS_BYTES) {
-        return result::err("Invalid channel_id (64 hex characters required).");
-    }
+        const std::vector<uint8_t> bytes = parse_address_hex(channel_id_hex);
+        if (bytes.empty() || static_cast<int>(bytes.size()) != ADDRESS_BYTES) {
+            return result::err("Invalid channel_id (64 hex characters required).");
+        }
 
-    auto [value, error] = ::get_channel_state(node, bytes.data());
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
+        auto [value, error] = ::get_channel_state(node, bytes.data());
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
 
-    std::string out(value);
-    OperationStatus free_status = free_cstring(value);
-    if (!is_ok(&free_status)) {
-        fprintf(
-            stderr, "Failed to free channel state string: %s\n", operation_status::take_message(free_status).c_str()
-        );
-    }
-    return result::ok(std::move(out));
+        std::string out(value);
+        OperationStatus free_status = free_cstring(value);
+        if (!is_ok(&free_status)) {
+            fprintf(
+                stderr, "Failed to free channel state string: %s\n", operation_status::take_message(free_status).c_str()
+            );
+        }
+        return result::ok(std::move(out));
+    });
 }
 
 namespace {
@@ -2119,14 +2322,18 @@ StdLogosResult take_json_result(char* value, OperationStatus error, const char* 
 }  // namespace
 
 StdLogosResult LogosBlockchainModule::channel_inscribe(const std::string& request_json) const {
-    // dry_run estimates work without a running node when gas prices are in the request.
-    auto [value, error] = ::channel_inscribe(node, request_json.c_str());
-    return take_json_result(value, error, "channel_inscribe");
+    return node_calls::call("channel_inscribe", node_calls::action_limit(), [=, this]() -> StdLogosResult {
+        // dry_run estimates work without a running node when gas prices are in the request.
+        auto [value, error] = ::channel_inscribe(node, request_json.c_str());
+        return take_json_result(value, error, "channel_inscribe");
+    });
 }
 
 StdLogosResult LogosBlockchainModule::channel_withdraw(const std::string& request_json) const {
-    auto [value, error] = ::channel_withdraw(node, request_json.c_str());
-    return take_json_result(value, error, "channel_withdraw");
+    return node_calls::call("channel_withdraw", node_calls::action_limit(), [=, this]() -> StdLogosResult {
+        auto [value, error] = ::channel_withdraw(node, request_json.c_str());
+        return take_json_result(value, error, "channel_withdraw");
+    });
 }
 
 StdLogosResult LogosBlockchainModule::channel_keygen(const std::string& key_path) {
@@ -2146,116 +2353,136 @@ StdLogosResult LogosBlockchainModule::channel_key_ident(const std::string& key_p
 }
 
 StdLogosResult LogosBlockchainModule::get_gas_prices() const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
-    auto [value, error] = ::get_gas_prices(node);
-    return take_json_result(value, error, "get_gas_prices");
+    return node_calls::call("get_gas_prices", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
+        auto [value, error] = ::get_gas_prices(node);
+        return take_json_result(value, error, "get_gas_prices");
+    });
 }
 
 StdLogosResult LogosBlockchainModule::sdp_get_declarations() const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
-    auto [value, error] = ::sdp_get_declarations(node);
-    return take_json_result(value, error, "sdp_get_declarations");
+    return node_calls::call("sdp_get_declarations", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
+        auto [value, error] = ::sdp_get_declarations(node);
+        return take_json_result(value, error, "sdp_get_declarations");
+    });
 }
 
 StdLogosResult LogosBlockchainModule::sdp_get_snapshot() const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
-    auto [value, error] = ::sdp_get_snapshot(node);
-    return take_json_result(value, error, "sdp_get_snapshot");
+    return node_calls::call("sdp_get_snapshot", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
+        auto [value, error] = ::sdp_get_snapshot(node);
+        return take_json_result(value, error, "sdp_get_snapshot");
+    });
 }
 
 StdLogosResult LogosBlockchainModule::sdp_get_finalized_declarations(const std::string& service_type) const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
-    auto [value, error] = ::sdp_get_finalized_declarations(node, service_type.c_str());
-    return take_json_result(value, error, "sdp_get_finalized_declarations");
+    return node_calls::call("sdp_get_finalized_declarations", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
+        auto [value, error] = ::sdp_get_finalized_declarations(node, service_type.c_str());
+        return take_json_result(value, error, "sdp_get_finalized_declarations");
+    });
 }
 
 StdLogosResult LogosBlockchainModule::sdp_post_declaration(const std::string& request_json) const {
-    auto [value, error] = ::sdp_post_declaration(node, request_json.c_str());
-    return take_json_result(value, error, "sdp_post_declaration");
+    return node_calls::call("sdp_post_declaration", node_calls::action_limit(), [=, this]() -> StdLogosResult {
+        auto [value, error] = ::sdp_post_declaration(node, request_json.c_str());
+        return take_json_result(value, error, "sdp_post_declaration");
+    });
 }
 
 StdLogosResult LogosBlockchainModule::sdp_post_activity(const std::string& request_json) const {
-    auto [value, error] = ::sdp_post_activity(node, request_json.c_str());
-    return take_json_result(value, error, "sdp_post_activity");
+    return node_calls::call("sdp_post_activity", node_calls::action_limit(), [=, this]() -> StdLogosResult {
+        auto [value, error] = ::sdp_post_activity(node, request_json.c_str());
+        return take_json_result(value, error, "sdp_post_activity");
+    });
 }
 
 StdLogosResult LogosBlockchainModule::sdp_post_withdrawal(const std::string& request_json) const {
-    auto [value, error] = ::sdp_post_withdrawal(node, request_json.c_str());
-    return take_json_result(value, error, "sdp_post_withdrawal");
+    return node_calls::call("sdp_post_withdrawal", node_calls::action_limit(), [=, this]() -> StdLogosResult {
+        auto [value, error] = ::sdp_post_withdrawal(node, request_json.c_str());
+        return take_json_result(value, error, "sdp_post_withdrawal");
+    });
 }
 
 StdLogosResult LogosBlockchainModule::wallet_get_claimable_vouchers() const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
+    return node_calls::call("wallet_get_claimable_vouchers", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
 
-    auto [value, error] = get_claimable_vouchers(node, nullptr);
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
+        auto [value, error] = get_claimable_vouchers(node, nullptr);
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
 
-    json obj;
-    obj["tip"] = bytes_to_hex(reinterpret_cast<const uint8_t*>(&value.tip), ADDRESS_BYTES);
-    obj["vouchers"] = json::array();
+        json obj;
+        obj["tip"] = bytes_to_hex(reinterpret_cast<const uint8_t*>(&value.tip), ADDRESS_BYTES);
+        obj["vouchers"] = json::array();
 
-    for (size_t i = 0; i < value.len; ++i) {
-        const auto& [commitment, nullifier] = value.vouchers[i];
-        obj["vouchers"].push_back({
-            {"commitment", bytes_to_hex(reinterpret_cast<const uint8_t*>(&commitment), ADDRESS_BYTES)},
-            {"nullifier", bytes_to_hex(reinterpret_cast<const uint8_t*>(&nullifier), ADDRESS_BYTES)},
-        });
-    }
+        for (size_t i = 0; i < value.len; ++i) {
+            const auto& [commitment, nullifier] = value.vouchers[i];
+            obj["vouchers"].push_back({
+                {"commitment", bytes_to_hex(reinterpret_cast<const uint8_t*>(&commitment), ADDRESS_BYTES)},
+                {"nullifier", bytes_to_hex(reinterpret_cast<const uint8_t*>(&nullifier), ADDRESS_BYTES)},
+            });
+        }
 
-    // Value is u64; serialized as a string to avoid JSON number precision loss.
-    obj["reward_amount"] = std::to_string(value.reward_amount);
-    obj["total_claimable"] = std::to_string(value.total_claimable);
+        // Value is u64; serialized as a string to avoid JSON number precision loss.
+        obj["reward_amount"] = std::to_string(value.reward_amount);
+        obj["total_claimable"] = std::to_string(value.total_claimable);
 
-    OperationStatus free_status = free_claimable_vouchers(value);
-    if (!is_ok(&free_status)) {
-        fprintf(stderr, "Failed to free claimable vouchers: %s\n", operation_status::take_message(free_status).c_str());
-    }
+        OperationStatus free_status = free_claimable_vouchers(value);
+        if (!is_ok(&free_status)) {
+            fprintf(stderr, "Failed to free claimable vouchers: %s\n", operation_status::take_message(free_status).c_str());
+        }
 
-    return result::ok(obj.dump());
+        return result::ok(obj.dump());
+    });
 }
 
 StdLogosResult LogosBlockchainModule::wallet_fund_tx(const std::string& request_json) const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
+    return node_calls::call("wallet_fund_tx", node_calls::action_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
 
-    auto [value, error] = ::wallet_fund_tx(node, request_json.c_str());
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
+        auto [value, error] = ::wallet_fund_tx(node, request_json.c_str());
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
 
-    std::string out(value);
-    OperationStatus free_status = free_cstring(value);
-    if (!is_ok(&free_status)) {
-        fprintf(stderr, "Failed to free funded tx string: %s\n", operation_status::take_message(free_status).c_str());
-    }
-    return result::ok(std::move(out));
+        std::string out(value);
+        OperationStatus free_status = free_cstring(value);
+        if (!is_ok(&free_status)) {
+            fprintf(stderr, "Failed to free funded tx string: %s\n", operation_status::take_message(free_status).c_str());
+        }
+        return result::ok(std::move(out));
+    });
 }
 
 // Transactions
 
 StdLogosResult LogosBlockchainModule::submit_signed_transaction(const std::string& signed_tx_json) const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
+    return node_calls::call("submit_signed_transaction", node_calls::action_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
 
-    auto [value, error] = ::submit_signed_transaction(node, signed_tx_json.c_str());
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
-    return result::ok(bytes_to_hex(reinterpret_cast<const uint8_t*>(&value), TX_HASH_BYTES));
+        auto [value, error] = ::submit_signed_transaction(node, signed_tx_json.c_str());
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
+        return result::ok(bytes_to_hex(reinterpret_cast<const uint8_t*>(&value), TX_HASH_BYTES));
+    });
 }
 
 // Blend
@@ -2264,513 +2491,554 @@ StdLogosResult LogosBlockchainModule::blend_join_as_core_node(
     const std::string& locator,
     const std::string& optional_service_note_id_hex
 ) const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
-
-    if (locator.empty()) {
-        return result::err("Invalid locator (must not be empty).");
-    }
-
-    std::vector<uint8_t> service_note_id_bytes;
-    if (!optional_service_note_id_hex.empty()) {
-        service_note_id_bytes = parse_address_hex(optional_service_note_id_hex);
-        if (static_cast<int>(service_note_id_bytes.size()) != ADDRESS_BYTES) {
-            return result::err("Invalid optional_service_note_id_hex (64 hex characters required, or empty to let the node pick).");
+    return node_calls::call("blend_join_as_core_node", node_calls::action_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
         }
-    }
-    const uint8_t* service_note_id = service_note_id_bytes.empty() ? nullptr : service_note_id_bytes.data();
 
-    auto [value, error] = ::blend_join_as_core_node(node, locator.c_str(), service_note_id);
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
+        if (locator.empty()) {
+            return result::err("Invalid locator (must not be empty).");
+        }
 
-    std::string declaration_id = bytes_to_hex(reinterpret_cast<const uint8_t*>(&value), sizeof(value));
-    fprintf(stderr, "Successfully joined as a core node. DeclarationId: %s\n", declaration_id.c_str());
-    return result::ok(std::move(declaration_id));
+        std::vector<uint8_t> service_note_id_bytes;
+        if (!optional_service_note_id_hex.empty()) {
+            service_note_id_bytes = parse_address_hex(optional_service_note_id_hex);
+            if (static_cast<int>(service_note_id_bytes.size()) != ADDRESS_BYTES) {
+                return result::err("Invalid optional_service_note_id_hex (64 hex characters required, or empty to let the node pick).");
+            }
+        }
+        const uint8_t* service_note_id = service_note_id_bytes.empty() ? nullptr : service_note_id_bytes.data();
+
+        auto [value, error] = ::blend_join_as_core_node(node, locator.c_str(), service_note_id);
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
+
+        std::string declaration_id = bytes_to_hex(reinterpret_cast<const uint8_t*>(&value), sizeof(value));
+        fprintf(stderr, "Successfully joined as a core node. DeclarationId: %s\n", declaration_id.c_str());
+        return result::ok(std::move(declaration_id));
+    });
 }
 
 StdLogosResult LogosBlockchainModule::blend_info() const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
+    return node_calls::call("blend_info", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
 
-    auto [value, error] = ::blend_info(node);
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
+        auto [value, error] = ::blend_info(node);
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
 
-    std::string out(value);
-    OperationStatus free_status = free_cstring(value);
-    if (!is_ok(&free_status)) {
-        fprintf(stderr, "Failed to free blend info string: %s\n", operation_status::take_message(free_status).c_str());
-    }
-    return result::ok(std::move(out));
+        std::string out(value);
+        OperationStatus free_status = free_cstring(value);
+        if (!is_ok(&free_status)) {
+            fprintf(stderr, "Failed to free blend info string: %s\n", operation_status::take_message(free_status).c_str());
+        }
+        return result::ok(std::move(out));
+    });
 }
 
 // Chain
 
 StdLogosResult LogosBlockchainModule::get_chain_id() const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
+    return node_calls::call("get_chain_id", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
 
-    auto [value, error] = ::get_chain_id(node);
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
+        auto [value, error] = ::get_chain_id(node);
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
 
-    std::string out(value);
-    OperationStatus free_status = free_cstring(value);
-    if (!is_ok(&free_status)) {
-        fprintf(stderr, "Failed to free chain ID string: %s\n", operation_status::take_message(free_status).c_str());
-    }
-    return result::ok(std::move(out));
+        std::string out(value);
+        OperationStatus free_status = free_cstring(value);
+        if (!is_ok(&free_status)) {
+            fprintf(stderr, "Failed to free chain ID string: %s\n", operation_status::take_message(free_status).c_str());
+        }
+        return result::ok(std::move(out));
+    });
 }
 
 // Metrics
 
 std::string LogosBlockchainModule::collectOpenMetricsText() const {
-    if (!node) {
-        fprintf(stderr, "Failed to collect OpenMetrics: the node is not running.\n");
-        return {};
-    }
+    return node_calls::run<std::string>("collectOpenMetricsText", node_calls::query_limit(), [=, this]() -> std::string {
+        if (!node) {
+            fprintf(stderr, "Failed to collect OpenMetrics: the node is not running.\n");
+            return {};
+        }
 
-    auto [value, error] = ::get_open_metrics(node);
-    if (!is_ok(&error)) {
-        fprintf(stderr, "Failed to collect OpenMetrics: %s\n", operation_status::take_message(error).c_str());
-        return {};
-    }
+        auto [value, error] = ::get_open_metrics(node);
+        if (!is_ok(&error)) {
+            fprintf(stderr, "Failed to collect OpenMetrics: %s\n", operation_status::take_message(error).c_str());
+            return {};
+        }
 
-    std::string out(value);
-    OperationStatus free_status = free_cstring(value);
-    if (!is_ok(&free_status)) {
-        fprintf(stderr, "Failed to free OpenMetrics document: %s\n", operation_status::take_message(free_status).c_str());
-    }
-    return out;
+        std::string out(value);
+        OperationStatus free_status = free_cstring(value);
+        if (!is_ok(&free_status)) {
+            fprintf(stderr, "Failed to free OpenMetrics document: %s\n", operation_status::take_message(free_status).c_str());
+        }
+        return out;
+    }, [](const std::string& message) {
+        fprintf(stderr, "Failed to collect OpenMetrics: %s\n", message.c_str());
+        return std::string();
+    });
 }
 
 // Network
 
 StdLogosResult LogosBlockchainModule::get_network_info() const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
+    return node_calls::call("get_network_info", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
 
-    auto [value, error] = ::get_network_info(node);
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
+        auto [value, error] = ::get_network_info(node);
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
 
-    json obj;
-    obj["n_peers"] = static_cast<int64_t>(value.n_peers);
-    obj["n_connections"] = value.n_connections;
-    obj["n_pending_connections"] = value.n_pending_connections;
-    obj["n_discovered_peers"] = static_cast<int64_t>(value.n_discovered_peers);
-    return result::ok(obj.dump());
+        json obj;
+        obj["n_peers"] = static_cast<int64_t>(value.n_peers);
+        obj["n_connections"] = value.n_connections;
+        obj["n_pending_connections"] = value.n_pending_connections;
+        obj["n_discovered_peers"] = static_cast<int64_t>(value.n_discovered_peers);
+        return result::ok(obj.dump());
+    });
 }
 
 // Explorer
 
 StdLogosResult LogosBlockchainModule::get_block(const std::string& header_id_hex) const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
+    return node_calls::call("get_block", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
 
-    const std::vector<uint8_t> bytes = parse_address_hex(header_id_hex);
-    if (bytes.empty() || static_cast<int>(bytes.size()) != ADDRESS_BYTES) {
-        return result::err("Header ID must be 64 hex characters (32 bytes).");
-    }
+        const std::vector<uint8_t> bytes = parse_address_hex(header_id_hex);
+        if (bytes.empty() || static_cast<int>(bytes.size()) != ADDRESS_BYTES) {
+            return result::err("Header ID must be 64 hex characters (32 bytes).");
+        }
 
-    auto [value, error] = ::get_block(node, reinterpret_cast<const HeaderId*>(bytes.data()));
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
+        auto [value, error] = ::get_block(node, reinterpret_cast<const HeaderId*>(bytes.data()));
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
 
-    std::string out(value);
-    OperationStatus free_status = free_cstring(value);
-    if (!is_ok(&free_status)) {
-        fprintf(stderr, "Failed to free block string: %s\n", operation_status::take_message(free_status).c_str());
-    }
-    return result::ok(std::move(out));
+        std::string out(value);
+        OperationStatus free_status = free_cstring(value);
+        if (!is_ok(&free_status)) {
+            fprintf(stderr, "Failed to free block string: %s\n", operation_status::take_message(free_status).c_str());
+        }
+        return result::ok(std::move(out));
+    });
 }
 
 StdLogosResult LogosBlockchainModule::get_blocks(const uint64_t from_slot, const uint64_t to_slot) const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
+    return node_calls::call("get_blocks", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
 
-    auto [value, error] = ::get_blocks(node, from_slot, to_slot);
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
+        auto [value, error] = ::get_blocks(node, from_slot, to_slot);
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
 
-    std::string out(value);
-    OperationStatus free_status = free_cstring(value);
-    if (!is_ok(&free_status)) {
-        fprintf(stderr, "Failed to free blocks string: %s\n", operation_status::take_message(free_status).c_str());
-    }
-    return result::ok(std::move(out));
+        std::string out(value);
+        OperationStatus free_status = free_cstring(value);
+        if (!is_ok(&free_status)) {
+            fprintf(stderr, "Failed to free blocks string: %s\n", operation_status::take_message(free_status).c_str());
+        }
+        return result::ok(std::move(out));
+    });
 }
 
 StdLogosResult LogosBlockchainModule::get_transaction(const std::string& tx_hash_hex) const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
+    return node_calls::call("get_transaction", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
 
-    const std::vector<uint8_t> bytes = parse_address_hex(tx_hash_hex);
-    if (bytes.empty() || static_cast<int>(bytes.size()) != ADDRESS_BYTES) {
-        return result::err("Transaction hash must be 64 hex characters (32 bytes).");
-    }
+        const std::vector<uint8_t> bytes = parse_address_hex(tx_hash_hex);
+        if (bytes.empty() || static_cast<int>(bytes.size()) != ADDRESS_BYTES) {
+            return result::err("Transaction hash must be 64 hex characters (32 bytes).");
+        }
 
-    auto [value, error] = ::get_transaction(node, reinterpret_cast<const TxHash*>(bytes.data()));
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
+        auto [value, error] = ::get_transaction(node, reinterpret_cast<const TxHash*>(bytes.data()));
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
 
-    std::string out(value);
-    OperationStatus free_status = free_cstring(value);
-    if (!is_ok(&free_status)) {
-        fprintf(stderr, "Failed to free transaction string: %s\n", operation_status::take_message(free_status).c_str());
-    }
-    return result::ok(std::move(out));
+        std::string out(value);
+        OperationStatus free_status = free_cstring(value);
+        if (!is_ok(&free_status)) {
+            fprintf(stderr, "Failed to free transaction string: %s\n", operation_status::take_message(free_status).c_str());
+        }
+        return result::ok(std::move(out));
+    });
 }
 
 // Cryptarchia
 
 StdLogosResult LogosBlockchainModule::get_cryptarchia_info() const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
+    return node_calls::call("get_cryptarchia_info", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
 
-    auto [value, error] = ::get_cryptarchia_info(node);
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
+        auto [value, error] = ::get_cryptarchia_info(node);
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
 
-    json obj;
-    obj["lib"] = bytes_to_hex(reinterpret_cast<const uint8_t*>(value->lib), ADDRESS_BYTES);
-    obj["lib_slot"] = static_cast<int64_t>(value->lib_slot);
-    obj["tip"] = bytes_to_hex(reinterpret_cast<const uint8_t*>(value->tip), ADDRESS_BYTES);
-    obj["slot"] = static_cast<int64_t>(value->slot);
-    obj["height"] = static_cast<int64_t>(value->height);
-    switch (value->mode) {
-    case State::Online:
-        obj["mode"] = "Online";
-        break;
-    case State::NotStarted:
-        obj["mode"] = "NotStarted";
-        break;
-    default:
-        obj["mode"] = "Bootstrapping";
-        break;
-    }
+        json obj;
+        obj["lib"] = bytes_to_hex(reinterpret_cast<const uint8_t*>(value->lib), ADDRESS_BYTES);
+        obj["lib_slot"] = static_cast<int64_t>(value->lib_slot);
+        obj["tip"] = bytes_to_hex(reinterpret_cast<const uint8_t*>(value->tip), ADDRESS_BYTES);
+        obj["slot"] = static_cast<int64_t>(value->slot);
+        obj["height"] = static_cast<int64_t>(value->height);
+        switch (value->mode) {
+        case State::Online:
+            obj["mode"] = "Online";
+            break;
+        case State::NotStarted:
+            obj["mode"] = "NotStarted";
+            break;
+        default:
+            obj["mode"] = "Bootstrapping";
+            break;
+        }
 
-    OperationStatus free_status = free_cryptarchia_info(value);
-    if (!is_ok(&free_status)) {
-        fprintf(stderr, "Failed to free cryptarchia info: %s\n", operation_status::take_message(free_status).c_str());
-    }
-    return result::ok(obj.dump());
+        OperationStatus free_status = free_cryptarchia_info(value);
+        if (!is_ok(&free_status)) {
+            fprintf(stderr, "Failed to free cryptarchia info: %s\n", operation_status::take_message(free_status).c_str());
+        }
+        return result::ok(obj.dump());
+    });
 }
 
 StdLogosResult LogosBlockchainModule::get_block_events(const std::string& header_id_hex) const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
+    return node_calls::call("get_block_events", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
 
-    const std::vector<uint8_t> bytes = parse_address_hex(header_id_hex);
-    if (bytes.empty() || static_cast<int>(bytes.size()) != ADDRESS_BYTES) {
-        return result::err("Header ID must be 64 hex characters (32 bytes).");
-    }
+        const std::vector<uint8_t> bytes = parse_address_hex(header_id_hex);
+        if (bytes.empty() || static_cast<int>(bytes.size()) != ADDRESS_BYTES) {
+            return result::err("Header ID must be 64 hex characters (32 bytes).");
+        }
 
-    auto [value, error] = ::get_block_events(node, reinterpret_cast<const HeaderId*>(bytes.data()));
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
+        auto [value, error] = ::get_block_events(node, reinterpret_cast<const HeaderId*>(bytes.data()));
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
 
-    std::string out(value);
-    OperationStatus free_status = free_cstring(value);
-    if (!is_ok(&free_status)) {
-        fprintf(
-            stderr, "Failed to free block events string: %s\n", operation_status::take_message(free_status).c_str()
-        );
-    }
-    return result::ok(std::move(out));
+        std::string out(value);
+        OperationStatus free_status = free_cstring(value);
+        if (!is_ok(&free_status)) {
+            fprintf(
+                stderr, "Failed to free block events string: %s\n", operation_status::take_message(free_status).c_str()
+            );
+        }
+        return result::ok(std::move(out));
+    });
 }
 
 // Time
 
 StdLogosResult LogosBlockchainModule::get_time_info() const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
-
-    auto [value, error] = ::get_time_info(node);
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
-
-    std::time_t genesis = static_cast<std::time_t>(value->genesis_time_unix);
-    std::tm genesis_tm{};
-#ifdef _WIN32
-    gmtime_s(&genesis_tm, &genesis);
-#else
-    gmtime_r(&genesis, &genesis_tm);
-#endif
-    char genesis_time[sizeof "YYYY-MM-DDTHH:MM:SSZ"];
-    std::strftime(genesis_time, sizeof genesis_time, "%Y-%m-%dT%H:%M:%SZ", &genesis_tm);
-
-    json era_timings = json::object();
-    for (size_t i = 0; i < value->era_timings_len; ++i) {
-        const EraTiming& era = value->era_timings[i];
-        era_timings[std::to_string(era.first_epoch)] = {
-            {"slot_duration_ms", static_cast<int64_t>(era.slot_duration_ms)},
-            {"slots_per_epoch", static_cast<int64_t>(era.slots_per_epoch)},
-        };
-    }
-
-    json obj;
-    obj["genesis_time"] = genesis_time;
-    obj["current_slot"] = static_cast<int64_t>(value->current_slot);
-    obj["current_epoch"] = value->current_epoch;
-    obj["era_timings"] = std::move(era_timings);
-
-    // Legacy fields (0.3.x payload) kept for UIs that compute a slot's wall
-    // time as genesis_time_unix_ms + slot * slot_duration_ms. With eras the
-    // slot length can change, so these describe the era the chain is in now:
-    // genesis_time_unix_ms is that era's start shifted back by its start slot,
-    // which keeps the formula exact for every slot of the current era.
-    {
-        std::vector<EraTiming> eras(value->era_timings, value->era_timings + value->era_timings_len);
-        std::sort(eras.begin(), eras.end(), [](const EraTiming& a, const EraTiming& b) {
-            return a.first_epoch < b.first_epoch;
-        });
-        int64_t era_start_ms = static_cast<int64_t>(value->genesis_time_unix) * 1000;
-        uint64_t era_start_slot = 0;
-        uint64_t duration = 0;
-        for (size_t i = 0; i < eras.size(); ++i) {
-            if (eras[i].first_epoch > value->current_epoch) {
-                break;
-            }
-            if (i > 0) {
-                const uint64_t epochs = static_cast<uint64_t>(eras[i].first_epoch - eras[i - 1].first_epoch);
-                const uint64_t slots = epochs * eras[i - 1].slots_per_epoch;
-                era_start_slot += slots;
-                era_start_ms += static_cast<int64_t>(slots * eras[i - 1].slot_duration_ms);
-            }
-            duration = eras[i].slot_duration_ms;
+    return node_calls::call("get_time_info", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
         }
-        if (duration > 0) {
-            obj["slot_duration_ms"] = static_cast<int64_t>(duration);
-            obj["genesis_time_unix_ms"] = era_start_ms - static_cast<int64_t>(era_start_slot * duration);
-        }
-    }
 
-    OperationStatus free_status = free_time_info(value);
-    if (!is_ok(&free_status)) {
-        fprintf(stderr, "Failed to free time info: %s\n", operation_status::take_message(free_status).c_str());
-    }
-    return result::ok(obj.dump());
+        auto [value, error] = ::get_time_info(node);
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
+
+        std::time_t genesis = static_cast<std::time_t>(value->genesis_time_unix);
+        std::tm genesis_tm{};
+    #ifdef _WIN32
+        gmtime_s(&genesis_tm, &genesis);
+    #else
+        gmtime_r(&genesis, &genesis_tm);
+    #endif
+        char genesis_time[sizeof "YYYY-MM-DDTHH:MM:SSZ"];
+        std::strftime(genesis_time, sizeof genesis_time, "%Y-%m-%dT%H:%M:%SZ", &genesis_tm);
+
+        json era_timings = json::object();
+        for (size_t i = 0; i < value->era_timings_len; ++i) {
+            const EraTiming& era = value->era_timings[i];
+            era_timings[std::to_string(era.first_epoch)] = {
+                {"slot_duration_ms", static_cast<int64_t>(era.slot_duration_ms)},
+                {"slots_per_epoch", static_cast<int64_t>(era.slots_per_epoch)},
+            };
+        }
+
+        json obj;
+        obj["genesis_time"] = genesis_time;
+        obj["current_slot"] = static_cast<int64_t>(value->current_slot);
+        obj["current_epoch"] = value->current_epoch;
+        obj["era_timings"] = std::move(era_timings);
+
+        // Legacy fields (0.3.x payload) kept for UIs that compute a slot's wall
+        // time as genesis_time_unix_ms + slot * slot_duration_ms. With eras the
+        // slot length can change, so these describe the era the chain is in now:
+        // genesis_time_unix_ms is that era's start shifted back by its start slot,
+        // which keeps the formula exact for every slot of the current era.
+        {
+            std::vector<EraTiming> eras(value->era_timings, value->era_timings + value->era_timings_len);
+            std::sort(eras.begin(), eras.end(), [](const EraTiming& a, const EraTiming& b) {
+                return a.first_epoch < b.first_epoch;
+            });
+            int64_t era_start_ms = static_cast<int64_t>(value->genesis_time_unix) * 1000;
+            uint64_t era_start_slot = 0;
+            uint64_t duration = 0;
+            for (size_t i = 0; i < eras.size(); ++i) {
+                if (eras[i].first_epoch > value->current_epoch) {
+                    break;
+                }
+                if (i > 0) {
+                    const uint64_t epochs = static_cast<uint64_t>(eras[i].first_epoch - eras[i - 1].first_epoch);
+                    const uint64_t slots = epochs * eras[i - 1].slots_per_epoch;
+                    era_start_slot += slots;
+                    era_start_ms += static_cast<int64_t>(slots * eras[i - 1].slot_duration_ms);
+                }
+                duration = eras[i].slot_duration_ms;
+            }
+            if (duration > 0) {
+                obj["slot_duration_ms"] = static_cast<int64_t>(duration);
+                obj["genesis_time_unix_ms"] = era_start_ms - static_cast<int64_t>(era_start_slot * duration);
+            }
+        }
+
+        OperationStatus free_status = free_time_info(value);
+        if (!is_ok(&free_status)) {
+            fprintf(stderr, "Failed to free time info: %s\n", operation_status::take_message(free_status).c_str());
+        }
+        return result::ok(obj.dump());
+    });
 }
 
 // PoW
 
 StdLogosResult LogosBlockchainModule::pow_start_mining() const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
+    return node_calls::call("pow_start_mining", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
 
-    OperationStatus status = ::pow_start_mining(node);
-    StdLogosResult rc = result::from_operation_status(status);
-    if (rc.success)
-        record_intent("mining_wanted", true);
-    return rc;
+        OperationStatus status = ::pow_start_mining(node);
+        StdLogosResult rc = result::from_operation_status(status);
+        if (rc.success)
+            record_intent("mining_wanted", true);
+        return rc;
+    });
 }
 
 StdLogosResult LogosBlockchainModule::pow_stop_mining() const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
+    return node_calls::call("pow_stop_mining", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
 
-    OperationStatus status = ::pow_stop_mining(node);
-    StdLogosResult rc = result::from_operation_status(status);
-    if (rc.success)
-        record_intent("mining_wanted", false);
-    return rc;
+        OperationStatus status = ::pow_stop_mining(node);
+        StdLogosResult rc = result::from_operation_status(status);
+        if (rc.success)
+            record_intent("mining_wanted", false);
+        return rc;
+    });
 }
 
 StdLogosResult LogosBlockchainModule::pow_set_max_threads(const std::string& max_threads) const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
-
-    std::string trimmed = max_threads;
-    trimmed.erase(0, trimmed.find_first_not_of(" \t\r\n"));
-    trimmed.erase(trimmed.find_last_not_of(" \t\r\n") + 1);
-
-    nlohmann::json settings = nlohmann::json::object();
-    if (trimmed.empty() || trimmed == "null") {
-        settings["max_threads"] = nullptr;
-    } else {
-        if (trimmed.size() > 4 || trimmed.find_first_not_of("0123456789") != std::string::npos) {
-            return result::err("max_threads must be a whole number from 1 to 1024, or empty for all CPUs.");
+    return node_calls::call("pow_set_max_threads", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
         }
-        const unsigned long threads = std::stoul(trimmed);
-        if (threads < 1 || threads > 1024) {
-            return result::err("max_threads must be a whole number from 1 to 1024, or empty for all CPUs.");
-        }
-        settings["max_threads"] = static_cast<uint64_t>(threads);
-    }
 
-    // The node replaces the whole mining section, and an omitted
-    // max_tickets_per_block would fall back to its default: carry the
-    // configured value over so only the thread count changes.
-    if (!node_config_path.empty()) {
-        UserConfigReader cfg;
-        std::string error;
-        const fs::path config = localPathFromFileUrl(node_config_path);
-        if (cfg.load(config, error)) {
-            const std::string tickets = cfg.scalarAt("/pow/mining/max_tickets_per_block");
-            if (!tickets.empty() && tickets.find_first_not_of("0123456789") == std::string::npos
-                && tickets.size() < 19) {
-                const unsigned long long n = std::stoull(tickets);
-                if (n > 0)
-                    settings["max_tickets_per_block"] = static_cast<uint64_t>(n);
+        std::string trimmed = max_threads;
+        trimmed.erase(0, trimmed.find_first_not_of(" \t\r\n"));
+        trimmed.erase(trimmed.find_last_not_of(" \t\r\n") + 1);
+
+        nlohmann::json settings = nlohmann::json::object();
+        if (trimmed.empty() || trimmed == "null") {
+            settings["max_threads"] = nullptr;
+        } else {
+            if (trimmed.size() > 4 || trimmed.find_first_not_of("0123456789") != std::string::npos) {
+                return result::err("max_threads must be a whole number from 1 to 1024, or empty for all CPUs.");
+            }
+            const unsigned long threads = std::stoul(trimmed);
+            if (threads < 1 || threads > 1024) {
+                return result::err("max_threads must be a whole number from 1 to 1024, or empty for all CPUs.");
+            }
+            settings["max_threads"] = static_cast<uint64_t>(threads);
+        }
+
+        // The node replaces the whole mining section, and an omitted
+        // max_tickets_per_block would fall back to its default: carry the
+        // configured value over so only the thread count changes.
+        if (!node_config_path.empty()) {
+            UserConfigReader cfg;
+            std::string error;
+            const fs::path config = localPathFromFileUrl(node_config_path);
+            if (cfg.load(config, error)) {
+                const std::string tickets = cfg.scalarAt("/pow/mining/max_tickets_per_block");
+                if (!tickets.empty() && tickets.find_first_not_of("0123456789") == std::string::npos
+                    && tickets.size() < 19) {
+                    const unsigned long long n = std::stoull(tickets);
+                    if (n > 0)
+                        settings["max_tickets_per_block"] = static_cast<uint64_t>(n);
+                }
             }
         }
-    }
 
-    const std::string settings_json = settings.dump();
-    OperationStatus status = ::pow_set_mining_settings(node, settings_json.c_str());
-    StdLogosResult rc = result::from_operation_status(status);
-    if (!rc.success)
-        return rc;
+        const std::string settings_json = settings.dump();
+        OperationStatus status = ::pow_set_mining_settings(node, settings_json.c_str());
+        StdLogosResult rc = result::from_operation_status(status);
+        if (!rc.success)
+            return rc;
 
-    nlohmann::json out = settings;
-    if (!out.contains("max_tickets_per_block"))
-        out["max_tickets_per_block"] = nullptr;
-    if (node_config_path.empty()) {
-        out["persisted"] = false;
-        out["persist_error"] = "The node's config path is unknown.";
-    } else {
-        nlohmann::json persist = nlohmann::json::object();
-        persist["max_threads"] = settings["max_threads"];
-        const StdLogosResult saved = pow_configure(node_config_path, persist.dump());
-        out["persisted"] = saved.success;
-        if (!saved.success)
-            out["persist_error"] = saved.error;
-    }
-    return result::ok(out.dump());
+        nlohmann::json out = settings;
+        if (!out.contains("max_tickets_per_block"))
+            out["max_tickets_per_block"] = nullptr;
+        if (node_config_path.empty()) {
+            out["persisted"] = false;
+            out["persist_error"] = "The node's config path is unknown.";
+        } else {
+            nlohmann::json persist = nlohmann::json::object();
+            persist["max_threads"] = settings["max_threads"];
+            const StdLogosResult saved = pow_configure(node_config_path, persist.dump());
+            out["persisted"] = saved.success;
+            if (!saved.success)
+                out["persist_error"] = saved.error;
+        }
+        return result::ok(out.dump());
+    });
 }
 
 StdLogosResult LogosBlockchainModule::pow_start_auto_claim() const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
+    return node_calls::call("pow_start_auto_claim", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
 
-    OperationStatus status = ::pow_start_auto_claim(node);
-    return result::from_operation_status(status);
+        OperationStatus status = ::pow_start_auto_claim(node);
+        return result::from_operation_status(status);
+    });
 }
 
 StdLogosResult LogosBlockchainModule::pow_stop_auto_claim() const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
+    return node_calls::call("pow_stop_auto_claim", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
 
-    OperationStatus status = ::pow_stop_auto_claim(node);
-    return result::from_operation_status(status);
+        OperationStatus status = ::pow_stop_auto_claim(node);
+        return result::from_operation_status(status);
+    });
 }
 
 StdLogosResult LogosBlockchainModule::pow_claim(const std::string& claim_address_hex) const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
-
-    // A null claim address pays out to whichever auto-claim target is furthest below its threshold.
-    std::vector<uint8_t> claim_address_bytes;
-    const uint8_t* claim_address = nullptr;
-    if (!claim_address_hex.empty()) {
-        claim_address_bytes = parse_address_hex(claim_address_hex);
-        if (static_cast<int>(claim_address_bytes.size()) != ADDRESS_BYTES) {
-            return result::err("Invalid claim address (64 hex characters or empty).");
+    return node_calls::call("pow_claim", node_calls::action_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
         }
-        claim_address = claim_address_bytes.data();
-    }
 
-    auto [value, error] = ::pow_claim(node, claim_address);
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
+        // A null claim address pays out to whichever auto-claim target is furthest below its threshold.
+        std::vector<uint8_t> claim_address_bytes;
+        const uint8_t* claim_address = nullptr;
+        if (!claim_address_hex.empty()) {
+            claim_address_bytes = parse_address_hex(claim_address_hex);
+            if (static_cast<int>(claim_address_bytes.size()) != ADDRESS_BYTES) {
+                return result::err("Invalid claim address (64 hex characters or empty).");
+            }
+            claim_address = claim_address_bytes.data();
+        }
 
-    return result::ok(bytes_to_hex(reinterpret_cast<const uint8_t*>(&value), TX_HASH_BYTES));
+        auto [value, error] = ::pow_claim(node, claim_address);
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
+
+        return result::ok(bytes_to_hex(reinterpret_cast<const uint8_t*>(&value), TX_HASH_BYTES));
+    });
 }
 
 StdLogosResult LogosBlockchainModule::pow_claimable_rewards() const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
+    return node_calls::call("pow_claimable_rewards", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
 
-    auto [value, error] = ::pow_claimable_rewards(node);
-    if (!is_ok(&error)) {
-        return result::err(operation_status::take_message(error));
-    }
+        auto [value, error] = ::pow_claimable_rewards(node);
+        if (!is_ok(&error)) {
+            return result::err(operation_status::take_message(error));
+        }
 
-    json obj;
-    obj["claimable_tickets"] = static_cast<int64_t>(value.claimable_tickets);
-    obj["slots_until_expiry"] = json::array();
-    for (size_t i = 0; i < value.len; ++i) {
-        obj["slots_until_expiry"].push_back(static_cast<int64_t>(value.slots_until_expiry[i]));
-    }
+        json obj;
+        obj["claimable_tickets"] = static_cast<int64_t>(value.claimable_tickets);
+        obj["slots_until_expiry"] = json::array();
+        for (size_t i = 0; i < value.len; ++i) {
+            obj["slots_until_expiry"].push_back(static_cast<int64_t>(value.slots_until_expiry[i]));
+        }
 
-    OperationStatus free_status = free_pow_claimable_rewards(value);
-    if (!is_ok(&free_status)) {
-        fprintf(
-            stderr, "Failed to free PoW claimable rewards: %s\n", operation_status::take_message(free_status).c_str()
-        );
-    }
-    return result::ok(obj.dump());
+        OperationStatus free_status = free_pow_claimable_rewards(value);
+        if (!is_ok(&free_status)) {
+            fprintf(
+                stderr, "Failed to free PoW claimable rewards: %s\n", operation_status::take_message(free_status).c_str()
+            );
+        }
+        return result::ok(obj.dump());
+    });
 }
 
 StdLogosResult LogosBlockchainModule::pow_status() const {
-    if (!node) {
-        return result::err("The node is not running.");
-    }
+    return node_calls::call("pow_status", node_calls::query_limit(), [=, this]() -> StdLogosResult {
+        if (!node) {
+            return result::err("The node is not running.");
+        }
 
-    auto [value, error] = ::pow_status(node);
-    if (!is_ok(&error)) {
-        // Freeing a failed result is a no-op, so this only matters if the FFI ever
-        // starts handing back a target list alongside an error.
-        static_cast<void>(free_pow_status(value));
-        return result::err(operation_status::take_message(error));
-    }
+        auto [value, error] = ::pow_status(node);
+        if (!is_ok(&error)) {
+            // Freeing a failed result is a no-op, so this only matters if the FFI ever
+            // starts handing back a target list alongside an error.
+            static_cast<void>(free_pow_status(value));
+            return result::err(operation_status::take_message(error));
+        }
 
-    json auto_claim;
-    auto_claim["is_armed"] = value.auto_claim.is_armed;
-    auto_claim["tick"] = {
-        {"unit", value.auto_claim.tick_unit == Slots ? "slots" : "seconds"},
-        {"value", static_cast<uint64_t>(value.auto_claim.tick)},
-    };
-    auto_claim["targets"] = json::array();
-    for (size_t i = 0; i < value.auto_claim.targets_len; ++i) {
-        const PoWClaimTargetStatus& target = value.auto_claim.targets[i];
-        json t;
-        t["public_key"] = bytes_to_hex(target.public_key, ADDRESS_BYTES);
-        // Value is u64; serialized as a string to avoid JSON number precision loss.
-        t["threshold"] = std::to_string(target.threshold);
-        // A missing balance means the node couldn't read the wallet.
-        t["balance"] = target.balance.is_some ? json(std::to_string(target.balance.value)) : json(nullptr);
-        auto_claim["targets"].push_back(std::move(t));
-    }
+        json auto_claim;
+        auto_claim["is_armed"] = value.auto_claim.is_armed;
+        auto_claim["tick"] = {
+            {"unit", value.auto_claim.tick_unit == Slots ? "slots" : "seconds"},
+            {"value", static_cast<uint64_t>(value.auto_claim.tick)},
+        };
+        auto_claim["targets"] = json::array();
+        for (size_t i = 0; i < value.auto_claim.targets_len; ++i) {
+            const PoWClaimTargetStatus& target = value.auto_claim.targets[i];
+            json t;
+            t["public_key"] = bytes_to_hex(target.public_key, ADDRESS_BYTES);
+            // Value is u64; serialized as a string to avoid JSON number precision loss.
+            t["threshold"] = std::to_string(target.threshold);
+            // A missing balance means the node couldn't read the wallet.
+            t["balance"] = target.balance.is_some ? json(std::to_string(target.balance.value)) : json(nullptr);
+            auto_claim["targets"].push_back(std::move(t));
+        }
 
-    json obj;
-    obj["is_mining"] = value.is_mining;
-    obj["are_rewards_enabled"] = value.are_rewards_enabled;
-    obj["auto_claim"] = std::move(auto_claim);
+        json obj;
+        obj["is_mining"] = value.is_mining;
+        obj["are_rewards_enabled"] = value.are_rewards_enabled;
+        obj["auto_claim"] = std::move(auto_claim);
 
-    OperationStatus free_status = free_pow_status(value);
-    if (!is_ok(&free_status)) {
-        fprintf(stderr, "Failed to free PoW status: %s\n", operation_status::take_message(free_status).c_str());
-    }
-    return result::ok(obj.dump());
+        OperationStatus free_status = free_pow_status(value);
+        if (!is_ok(&free_status)) {
+            fprintf(stderr, "Failed to free PoW status: %s\n", operation_status::take_message(free_status).c_str());
+        }
+        return result::ok(obj.dump());
+    });
 }
