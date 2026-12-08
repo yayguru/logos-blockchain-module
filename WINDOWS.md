@@ -33,6 +33,7 @@ Node (`logos-blockchain` 0.4.2 — upstream release 0.4.2: during bootstrap only
 
 Module (this repository, branch `windows-0.4.0`):
 
+* `src/module_log.{h,cpp}` (0.4.2+windows.2): the module no longer writes to stderr from its own threads. Lines go to a bounded queue and one logger thread writes them (dropping and counting lines when stderr is not being read). Before, a stderr pipe that nobody drained blocked the node's block callback inside `fprintf` while it held the C runtime's stderr lock; the dispatch thread then blocked behind it, and the Blockchain app showed "No response from the node" for hours while the node kept running.
 * `flake.nix`: exposes the `x86_64-windows` cross target; links the prebuilt MinGW node library
   (the upstream Nix node build does not cross-compile to MinGW: rapidsnark/circuits).
 * libfyaml for MinGW is built with its CMake build (the autotools build cannot target MinGW), with two fixes:
@@ -74,7 +75,7 @@ Short version:
 1. Install Logos Basecamp 0.4.0 for Windows (the official setup).
 2. Download `blockchain_module-0.4.2-windows-x86_64.lgx` from the newest
    [module release](https://github.com/yayguru/logos-blockchain-module/releases)
-   (current: [v0.4.2-windows.1](https://github.com/yayguru/logos-blockchain-module/releases/tag/v0.4.2-windows.1)) and
+   (current: [v0.4.2-windows.2](https://github.com/yayguru/logos-blockchain-module/releases/tag/v0.4.2-windows.2)) and
    `blockchain_ui-0.4.1-windows-x86_64.lgx` from the newest [UI release](https://github.com/yayguru/logos-blockchain-ui/releases)
    (current: [v0.4.1-windows.2](https://github.com/yayguru/logos-blockchain-ui/releases/tag/v0.4.1-windows.2)).
 3. Basecamp → Package Manager → **Install Local Package** → the module `.lgx` first, then the UI `.lgx`.
