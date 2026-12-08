@@ -14,6 +14,8 @@ set(BLOCKCHAIN_MODULE_SOURCES
     src/user_config_reader.cpp
     src/config_paths.h
     src/config_paths.cpp
+    src/module_log.h
+    src/module_log.cpp
 )
 
 # The mock variant (`nix build .#mock`) answers the node half of the C API from

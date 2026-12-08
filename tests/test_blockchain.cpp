@@ -4,6 +4,7 @@
 #include <logos_test.h>
 #include "logos_blockchain_module.h"
 #include "config_paths.h"
+#include "module_log.h"
 
 #include <cstdlib>
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <string>
 #include <unistd.h>
 #include <vector>
+#include <cstdio>
 #include <chrono>
 #include <thread>
 
@@ -2520,6 +2522,55 @@ LOGOS_TEST(new_block_stream_forwards_wrapped_json_and_null_sentinel) {
 
     g_lastNewBlockCallback(nullptr);
     LOGOS_ASSERT_EQ(g_lastNewBlockEventJson, std::string("null"));
+    delete module;
+}
+
+// The host reads this process's stderr through a pipe. When nobody drains it,
+// logging must not block block events or node calls. (Before the fix, a full
+// stderr pipe froze the module for 21 hours: the block callback blocked inside
+// fprintf(stderr) holding the CRT stderr lock, and the dispatch thread then
+// blocked behind it in node_calls::run.)
+LOGOS_TEST(full_stderr_pipe_does_not_block_block_events_or_calls) {
+    auto t = LogosTestContext("blockchain_module");
+    TempDir tmpDir;
+    auto* module = createStartedModule(t, tmpDir);
+    LOGOS_ASSERT_TRUE(module != nullptr);
+    LOGOS_ASSERT_TRUE(g_lastNewBlockCallback != nullptr);
+
+    int fds[2];
+    LOGOS_ASSERT_EQ(pipe(fds), 0);
+    fflush(stderr);
+    const int saved = dup(STDERR_FILENO);
+    dup2(fds[1], STDERR_FILENO); // nobody reads fds[0] until the end
+
+    const std::string block = R"({"slot":1,"padding":")" + std::string(2000, 'x') + R"("})";
+    const auto started = std::chrono::steady_clock::now();
+    std::thread stream([&] {
+        for (int n = 0; n < 8000; ++n)
+            g_lastNewBlockCallback(block.c_str());
+    });
+    bool calls_answered = true;
+    for (int n = 0; n < 200; ++n) {
+        const StdLogosResult result = module->wallet_get_balance("zz");
+        calls_answered = calls_answered && contains(result.error, "64 hex characters");
+    }
+    stream.join();
+    const auto took = std::chrono::steady_clock::now() - started;
+    const std::uint64_t dropped = module_log::dropped();
+
+    dup2(saved, STDERR_FILENO);
+    close(saved);
+    close(fds[1]);
+    std::thread([fd = fds[0]] {
+        char buffer[65536];
+        while (read(fd, buffer, sizeof buffer) > 0) {
+        }
+        close(fd);
+    }).detach();
+
+    LOGOS_ASSERT_TRUE(calls_answered);
+    LOGOS_ASSERT_TRUE(took < std::chrono::seconds(10));
+    LOGOS_ASSERT_TRUE(dropped > 0);
     delete module;
 }
 

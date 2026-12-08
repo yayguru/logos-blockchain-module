@@ -11,6 +11,7 @@ logos_test(
         ../src/logos_blockchain_module.cpp
         ../src/user_config_reader.cpp
         ../src/config_paths.cpp
+        ../src/module_log.cpp
     TEST_SOURCES
         main.cpp
         test_blockchain.cpp
@@ -39,6 +40,7 @@ if(LIBLOGOS_BLOCKCHAIN_PATH)
             ../src/logos_blockchain_module.cpp
             ../src/user_config_reader.cpp
             ../src/config_paths.cpp
+        ../src/module_log.cpp
         TEST_SOURCES
             main.cpp
             test_blockchain.cpp

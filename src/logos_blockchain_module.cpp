@@ -2,6 +2,7 @@
 
 #include "user_config_reader.h"
 #include "config_paths.h"
+#include "module_log.h"
 
 #include <algorithm>
 #include <chrono>
@@ -158,9 +159,9 @@ namespace node_calls {
                 try {
                     value = body();
                 } catch (const std::exception& e) {
-                    fprintf(stderr, "node call %s threw: %s\n", name.c_str(), e.what());
+                    module_log::print("node call %s threw: %s\n", name.c_str(), e.what());
                 } catch (...) {
-                    fprintf(stderr, "node call %s threw an unknown exception\n", name.c_str());
+                    module_log::print("node call %s threw an unknown exception\n", name.c_str());
                 }
                 {
                     std::lock_guard<std::mutex> lock(slot->mutex);
@@ -173,7 +174,7 @@ namespace node_calls {
                     std::lock_guard<std::mutex> lock(g.mutex);
                     --g.in_flight;
                     if (g.stuck.erase(name))
-                        fprintf(stderr, "node call %s finished after its deadline; its result was discarded\n",
+                        module_log::print("node call %s finished after its deadline; its result was discarded\n",
                                 name.c_str());
                 }
                 g.idle.notify_all();
@@ -204,7 +205,7 @@ namespace node_calls {
         }
         const long long ms = static_cast<long long>(limit.count());
         const std::string took = ms % 1000 == 0 ? std::to_string(ms / 1000) + " s" : std::to_string(ms) + " ms";
-        fprintf(stderr, "node call %s did not return within %s; answering with an error, the call keeps running\n",
+        module_log::print("node call %s did not return within %s; answering with an error, the call keeps running\n",
                 name.c_str(), took.c_str());
         return on_timeout("The node did not answer " + name + " within " + took +
                           ". The node itself may still be following the chain; the call keeps running "
@@ -714,12 +715,12 @@ void LogosBlockchainModule::on_new_block_callback(const char* block) {
         return;
     }
     if (!block) {
-        fprintf(stderr, "New block stream ended.\n");
+        module_log::print("New block stream ended.\n");
         s_instance->is_new_blocks_subscribed = false;
         s_instance->newBlock("null");
         return;
     }
-    fprintf(stderr, "Received new block: %s\n", block);
+    module_log::print("Received new block: %s\n", block);
     json j;
     j["block"] = std::string(block);
     s_instance->newBlock(j.dump());
@@ -738,7 +739,7 @@ void LogosBlockchainModule::on_processed_block_callback(const char* event) {
         return;
     }
     if (!event) {
-        fprintf(stderr, "Processed block stream ended.\n");
+        module_log::print("Processed block stream ended.\n");
         s_instance->is_processed_blocks_subscribed = false;
         s_instance->processedBlock("null");
         return;
@@ -751,7 +752,7 @@ void LogosBlockchainModule::on_lib_block_callback(const char* event) {
         return;
     }
     if (!event) {
-        fprintf(stderr, "LIB block stream ended.\n");
+        module_log::print("LIB block stream ended.\n");
         s_instance->is_lib_blocks_subscribed = false;
         s_instance->libBlock("null");
         return;
@@ -767,7 +768,7 @@ LogosBlockchainModule::~LogosBlockchainModule() {
     autostart_cancel = true;
     // Node calls left running past their deadline still point at this object.
     if (!node_calls::wait_idle(std::chrono::seconds(5)))
-        fprintf(stderr, "~LogosBlockchainModule: %d node call(s) still running\n", node_calls::in_flight());
+        module_log::print("~LogosBlockchainModule: %d node call(s) still running\n", node_calls::in_flight());
     if (autostart_thread.joinable()) {
         autostart_thread.join();
     }
@@ -786,7 +787,7 @@ StdLogosResult LogosBlockchainModule::generate_user_config(const std::string& js
     try {
         parsed_args = json::parse(json_args);
     } catch (const json::parse_error& e) {
-        fprintf(stderr, "Failed to parse JSON args: %s\n", e.what());
+        module_log::print("Failed to parse JSON args: %s\n", e.what());
         return result::err(std::string("Failed to parse JSON args: ") + e.what());
     }
 
@@ -829,15 +830,11 @@ StdLogosResult LogosBlockchainModule::generate_user_config(const std::string& js
             }
             parsed_args["output"] = (base / output_rel).lexically_normal().string();
 
-            fprintf(
-                stderr,
-                "generate_user_config: routing output/state/logs under instance persistence path: %s\n",
+            module_log::print("generate_user_config: routing output/state/logs under instance persistence path: %s\n",
                 persistence.c_str()
             );
         } else {
-            fprintf(
-                stderr,
-                "generate_user_config: use_persistence_paths requested but no instance persistence path is set; "
+            module_log::print("generate_user_config: use_persistence_paths requested but no instance persistence path is set; "
                 "leaving paths unchanged.\n"
             );
         }
@@ -882,11 +879,11 @@ StdLogosResult LogosBlockchainModule::start(const std::string& config_path, cons
     if (node && !config_path.empty() && same_config_path(localPathFromFileUrl(config_path), node_config_path)) {
         // Autostart (or a UI that was reloaded) got there first with the same
         // config: this is the node the caller asked for, not a second one.
-        fprintf(stderr, "start: the node is already running with this config\n");
+        module_log::print("start: the node is already running with this config\n");
         return result::ok();
     }
     if (node) {
-        fprintf(stderr, "Could not execute the operation: The node is already running.\n");
+        module_log::print("Could not execute the operation: The node is already running.\n");
         return result::err("The node is already running.");
     }
 
@@ -896,9 +893,9 @@ StdLogosResult LogosBlockchainModule::start(const std::string& config_path, cons
         const char* env = std::getenv("LB_CONFIG_PATH");
         if (env && *env) {
             effective_config_path = env;
-            fprintf(stderr, "Using config from LB_CONFIG_PATH: %s\n", effective_config_path.c_str());
+            module_log::print("Using config from LB_CONFIG_PATH: %s\n", effective_config_path.c_str());
         } else {
-            fprintf(stderr, "Config path was not specified and LB_CONFIG_PATH is not set.\n");
+            module_log::print("Config path was not specified and LB_CONFIG_PATH is not set.\n");
             return result::err("Config path was not specified and LB_CONFIG_PATH is not set.");
         }
     }
@@ -914,9 +911,7 @@ StdLogosResult LogosBlockchainModule::start(const std::string& config_path, cons
         if (const auto configured = config_paths::read_state_base_folder(config_file)) {
             const fs::path resolved = config_paths::resolve_state_base_folder(config_file, *configured);
             config_paths::set_env("STATE_PATH", resolved.string());
-            fprintf(
-                stderr,
-                "start: resolving state.base_folder against the config directory: %s\n",
+            module_log::print("start: resolving state.base_folder against the config directory: %s\n",
                 resolved.string().c_str()
             );
         }
@@ -1006,7 +1001,7 @@ StdLogosResult LogosBlockchainModule::node_status() const {
 StdLogosResult LogosBlockchainModule::stop_node() {
     std::lock_guard<std::recursive_mutex> lock(lifecycle_mutex);
     if (!node) {
-        fprintf(stderr, "Could not execute the operation: The node is not running.\n");
+        module_log::print("Could not execute the operation: The node is not running.\n");
         return result::err("The node is not running.");
     }
 
@@ -1019,16 +1014,16 @@ StdLogosResult LogosBlockchainModule::stop_node() {
     LogosBlockchainNode* const stopping = node;
     node = nullptr;
     if (!node_calls::wait_idle(std::chrono::seconds(10))) {
-        fprintf(stderr, "stop: %d node call(s) still running; shutting the node down anyway\n",
+        module_log::print("stop: %d node call(s) still running; shutting the node down anyway\n",
                 node_calls::in_flight());
     }
 
     OperationStatus status = shutdown_node(stopping);
     if (!is_ok(&status)) {
-        fprintf(stderr, "Could not stop the node: %s\n", operation_status::take_message(status).c_str());
+        module_log::print("Could not stop the node: %s\n", operation_status::take_message(status).c_str());
     }
     if (!node_calls::wait_idle(std::chrono::seconds(5))) {
-        fprintf(stderr, "stop: %d node call(s) outlived the node shutdown\n", node_calls::in_flight());
+        module_log::print("stop: %d node call(s) outlived the node shutdown\n", node_calls::in_flight());
     }
 
     node_config_path.clear();
@@ -1105,7 +1100,7 @@ void LogosBlockchainModule::record_intent(const char* key, bool value, const std
         obj["deployment"] = deployment;
     }
     if (!autostart::write(persistence, obj))
-        fprintf(stderr, "autostart: could not write %s\n", autostart::file_for(persistence).string().c_str());
+        module_log::print("autostart: could not write %s\n", autostart::file_for(persistence).string().c_str());
 }
 
 StdLogosResult LogosBlockchainModule::autostart_get() const {
@@ -1145,7 +1140,7 @@ void LogosBlockchainModule::onContextReady() {
     const std::string config = autostart::text(obj, "config_path");
     std::error_code ec;
     if (config.empty() || !fs::is_regular_file(fs::path(config), ec)) {
-        fprintf(stderr, "autostart: skipped, the last config is missing: %s\n", config.c_str());
+        module_log::print("autostart: skipped, the last config is missing: %s\n", config.c_str());
         return;
     }
     const bool mining = autostart::flag(obj, "mining_wanted", false);
@@ -1163,12 +1158,12 @@ void LogosBlockchainModule::autostart_run(std::string config, std::string deploy
         if (autostart_cancel)
             return;
         if (node) {
-            fprintf(stderr, "autostart: the node is already running\n");
+            module_log::print("autostart: the node is already running\n");
         } else {
-            fprintf(stderr, "autostart: starting the node with %s\n", config.c_str());
+            module_log::print("autostart: starting the node with %s\n", config.c_str());
             StdLogosResult rc = start(config, deployment);
             if (!rc.success) {
-                fprintf(stderr, "autostart: start failed\n");
+                module_log::print("autostart: start failed\n");
                 return;
             }
         }
@@ -1196,7 +1191,7 @@ void LogosBlockchainModule::autostart_run(std::string config, std::string deploy
             continue;
         }
         StdLogosResult rc = pow_start_mining();
-        fprintf(stderr, "autostart: node Online, PoW mining %s\n", rc.success ? "restarted" : "could not be started");
+        module_log::print("autostart: node Online, PoW mining %s\n", rc.success ? "restarted" : "could not be started");
         return;
     }
 }
@@ -1222,7 +1217,7 @@ StdLogosResult LogosBlockchainModule::does_state_exist() const {
 
 StdLogosResult LogosBlockchainModule::purge_state() const {
     if (node) {
-        fprintf(stderr, "Could not purge state: the node is running.\n");
+        module_log::print("Could not purge state: the node is running.\n");
         return result::err("The node is running. Stop it before purging state.");
     }
 
@@ -1235,7 +1230,7 @@ StdLogosResult LogosBlockchainModule::purge_state() const {
     std::error_code error_code;
     fs::remove_all(state_path, error_code);
     if (error_code) {
-        fprintf(stderr, "Failed to purge %s: %s\n", state_path.string().c_str(), error_code.message().c_str());
+        module_log::print("Failed to purge %s: %s\n", state_path.string().c_str(), error_code.message().c_str());
         return result::err("Failed to remove " + state_path.string() + ": " + error_code.message());
     }
 
@@ -1274,7 +1269,7 @@ StdLogosResult LogosBlockchainModule::show_config(const std::string& config_path
     std::string out(value);
     OperationStatus free_status = free_cstring(value);
     if (!is_ok(&free_status)) {
-        fprintf(stderr, "Failed to free config string: %s\n", operation_status::take_message(free_status).c_str());
+        module_log::print("Failed to free config string: %s\n", operation_status::take_message(free_status).c_str());
     }
     return result::ok(std::move(out));
 }
@@ -1302,7 +1297,7 @@ StdLogosResult LogosBlockchainModule::generate_key(
     const std::string out(value);
     OperationStatus free_status = free_cstring(value);
     if (!is_ok(&free_status)) {
-        fprintf(stderr, "Failed to free key id string: %s\n", operation_status::take_message(free_status).c_str());
+        module_log::print("Failed to free key id string: %s\n", operation_status::take_message(free_status).c_str());
     }
     return result::ok(out);
 }
@@ -1315,7 +1310,7 @@ StdLogosResult LogosBlockchainModule::add_key(
 ) {
     KeyType type{};
     if (!parse_key_type(key_type, type)) {
-        fprintf(stderr, "Invalid key_type (expected \"ed25519\" or \"zk\").\n");
+        module_log::print("Invalid key_type (expected \"ed25519\" or \"zk\").\n");
         return result::err(R"(Invalid key_type (expected "ed25519" or "zk").)");
     }
 
@@ -1578,7 +1573,7 @@ StdLogosResult LogosBlockchainModule::wallet_create_account(
             return restore("Auto-claim target " + target + " would not be tracked; the node would refuse to start.");
     }
 
-    fprintf(stderr, "wallet_create_account: added '%s' (%s)\n", title.c_str(), key_id.c_str());
+    module_log::print("wallet_create_account: added '%s' (%s)\n", title.c_str(), key_id.c_str());
     nlohmann::json out{
         {"key_id", key_id},
         {"public_key", key_id},
@@ -1743,7 +1738,7 @@ StdLogosResult LogosBlockchainModule::pow_configure(
         return result::err(std::move(error));
     }
 
-    fprintf(stderr, "pow_configure: applied\n%s", extra_yaml.c_str());
+    module_log::print("pow_configure: applied\n%s", extra_yaml.c_str());
     return result::ok();
 }
 
@@ -1876,7 +1871,7 @@ StdLogosResult LogosBlockchainModule::get_peer_id(const std::string& config_path
     const std::string out(value);
     OperationStatus free_status = free_cstring(value);
     if (!is_ok(&free_status)) {
-        fprintf(stderr, "Failed to free peer id string: %s\n", operation_status::take_message(free_status).c_str());
+        module_log::print("Failed to free peer id string: %s\n", operation_status::take_message(free_status).c_str());
     }
     return result::ok(out);
 }
@@ -1885,7 +1880,7 @@ StdLogosResult LogosBlockchainModule::get_peer_id(const std::string& config_path
 
 StdLogosResult LogosBlockchainModule::wallet_get_balance(const std::string& address_hex) const {
     return node_calls::call("wallet_get_balance", node_calls::query_limit(), [=, this]() -> StdLogosResult {
-        fprintf(stderr, "wallet_get_balance: address_hex=%s\n", address_hex.c_str());
+        module_log::print("wallet_get_balance: address_hex=%s\n", address_hex.c_str());
         if (!node) {
             return result::err("The node is not running.");
         }
@@ -1976,7 +1971,7 @@ StdLogosResult LogosBlockchainModule::wallet_transfer_funds(
 StdLogosResult LogosBlockchainModule::wallet_get_known_addresses() const {
     return node_calls::call("wallet_get_known_addresses", node_calls::query_limit(), [=, this]() -> StdLogosResult {
         if (!node) {
-            fprintf(stderr, "Could not execute the operation: The node is not running.\n");
+            module_log::print("Could not execute the operation: The node is not running.\n");
             return result::err("The node is not running.");
         }
         auto [value, error] = get_known_addresses(node);
@@ -1993,11 +1988,9 @@ StdLogosResult LogosBlockchainModule::wallet_get_known_addresses() const {
         }
         OperationStatus free_status = free_known_addresses(value);
         if (!is_ok(&free_status)) {
-            fprintf(stderr, "Failed to free known addresses: %s\n", operation_status::take_message(free_status).c_str());
+            module_log::print("Failed to free known addresses: %s\n", operation_status::take_message(free_status).c_str());
         }
-        fprintf(
-            stderr,
-            "blockchain lib: known addresses, count=%zu sample:%s\n",
+        module_log::print("blockchain lib: known addresses, count=%zu sample:%s\n",
             out.size(),
             out.empty() ? "(none)" : out.front().c_str()
         );
@@ -2049,7 +2042,7 @@ StdLogosResult LogosBlockchainModule::wallet_get_notes(
 
         OperationStatus free_status = free_wallet_notes(value);
         if (!is_ok(&free_status)) {
-            fprintf(stderr, "Failed to free wallet notes: %s\n", operation_status::take_message(free_status).c_str());
+            module_log::print("Failed to free wallet notes: %s\n", operation_status::take_message(free_status).c_str());
         }
         return result::ok(obj.dump());
     });
@@ -2093,7 +2086,7 @@ StdLogosResult LogosBlockchainModule::wallet_get_leader_aged_notes(const std::st
 
         OperationStatus free_status = free_leader_aged_notes(value);
         if (!is_ok(&free_status)) {
-            fprintf(stderr, "Failed to free leader aged notes: %s\n", operation_status::take_message(free_status).c_str());
+            module_log::print("Failed to free leader aged notes: %s\n", operation_status::take_message(free_status).c_str());
         }
         return result::ok(obj.dump());
     });
@@ -2297,8 +2290,7 @@ StdLogosResult LogosBlockchainModule::get_channel_state(const std::string& chann
         std::string out(value);
         OperationStatus free_status = free_cstring(value);
         if (!is_ok(&free_status)) {
-            fprintf(
-                stderr, "Failed to free channel state string: %s\n", operation_status::take_message(free_status).c_str()
+            module_log::print("Failed to free channel state string: %s\n", operation_status::take_message(free_status).c_str()
             );
         }
         return result::ok(std::move(out));
@@ -2314,7 +2306,7 @@ StdLogosResult take_json_result(char* value, OperationStatus error, const char* 
     std::string out(value ? value : "");
     OperationStatus free_status = free_cstring(value);
     if (!is_ok(&free_status)) {
-        fprintf(stderr, "Failed to free %s string: %s\n", what, operation_status::take_message(free_status).c_str());
+        module_log::print("Failed to free %s string: %s\n", what, operation_status::take_message(free_status).c_str());
     }
     return result::ok(std::move(out));
 }
@@ -2442,7 +2434,7 @@ StdLogosResult LogosBlockchainModule::wallet_get_claimable_vouchers() const {
 
         OperationStatus free_status = free_claimable_vouchers(value);
         if (!is_ok(&free_status)) {
-            fprintf(stderr, "Failed to free claimable vouchers: %s\n", operation_status::take_message(free_status).c_str());
+            module_log::print("Failed to free claimable vouchers: %s\n", operation_status::take_message(free_status).c_str());
         }
 
         return result::ok(obj.dump());
@@ -2463,7 +2455,7 @@ StdLogosResult LogosBlockchainModule::wallet_fund_tx(const std::string& request_
         std::string out(value);
         OperationStatus free_status = free_cstring(value);
         if (!is_ok(&free_status)) {
-            fprintf(stderr, "Failed to free funded tx string: %s\n", operation_status::take_message(free_status).c_str());
+            module_log::print("Failed to free funded tx string: %s\n", operation_status::take_message(free_status).c_str());
         }
         return result::ok(std::move(out));
     });
@@ -2515,7 +2507,7 @@ StdLogosResult LogosBlockchainModule::blend_join_as_core_node(
         }
 
         std::string declaration_id = bytes_to_hex(reinterpret_cast<const uint8_t*>(&value), sizeof(value));
-        fprintf(stderr, "Successfully joined as a core node. DeclarationId: %s\n", declaration_id.c_str());
+        module_log::print("Successfully joined as a core node. DeclarationId: %s\n", declaration_id.c_str());
         return result::ok(std::move(declaration_id));
     });
 }
@@ -2534,7 +2526,7 @@ StdLogosResult LogosBlockchainModule::blend_info() const {
         std::string out(value);
         OperationStatus free_status = free_cstring(value);
         if (!is_ok(&free_status)) {
-            fprintf(stderr, "Failed to free blend info string: %s\n", operation_status::take_message(free_status).c_str());
+            module_log::print("Failed to free blend info string: %s\n", operation_status::take_message(free_status).c_str());
         }
         return result::ok(std::move(out));
     });
@@ -2556,7 +2548,7 @@ StdLogosResult LogosBlockchainModule::get_chain_id() const {
         std::string out(value);
         OperationStatus free_status = free_cstring(value);
         if (!is_ok(&free_status)) {
-            fprintf(stderr, "Failed to free chain ID string: %s\n", operation_status::take_message(free_status).c_str());
+            module_log::print("Failed to free chain ID string: %s\n", operation_status::take_message(free_status).c_str());
         }
         return result::ok(std::move(out));
     });
@@ -2567,24 +2559,24 @@ StdLogosResult LogosBlockchainModule::get_chain_id() const {
 std::string LogosBlockchainModule::collectOpenMetricsText() const {
     return node_calls::run<std::string>("collectOpenMetricsText", node_calls::query_limit(), [=, this]() -> std::string {
         if (!node) {
-            fprintf(stderr, "Failed to collect OpenMetrics: the node is not running.\n");
+            module_log::print("Failed to collect OpenMetrics: the node is not running.\n");
             return {};
         }
 
         auto [value, error] = ::get_open_metrics(node);
         if (!is_ok(&error)) {
-            fprintf(stderr, "Failed to collect OpenMetrics: %s\n", operation_status::take_message(error).c_str());
+            module_log::print("Failed to collect OpenMetrics: %s\n", operation_status::take_message(error).c_str());
             return {};
         }
 
         std::string out(value);
         OperationStatus free_status = free_cstring(value);
         if (!is_ok(&free_status)) {
-            fprintf(stderr, "Failed to free OpenMetrics document: %s\n", operation_status::take_message(free_status).c_str());
+            module_log::print("Failed to free OpenMetrics document: %s\n", operation_status::take_message(free_status).c_str());
         }
         return out;
     }, [](const std::string& message) {
-        fprintf(stderr, "Failed to collect OpenMetrics: %s\n", message.c_str());
+        module_log::print("Failed to collect OpenMetrics: %s\n", message.c_str());
         return std::string();
     });
 }
@@ -2632,7 +2624,7 @@ StdLogosResult LogosBlockchainModule::get_block(const std::string& header_id_hex
         std::string out(value);
         OperationStatus free_status = free_cstring(value);
         if (!is_ok(&free_status)) {
-            fprintf(stderr, "Failed to free block string: %s\n", operation_status::take_message(free_status).c_str());
+            module_log::print("Failed to free block string: %s\n", operation_status::take_message(free_status).c_str());
         }
         return result::ok(std::move(out));
     });
@@ -2652,7 +2644,7 @@ StdLogosResult LogosBlockchainModule::get_blocks(const uint64_t from_slot, const
         std::string out(value);
         OperationStatus free_status = free_cstring(value);
         if (!is_ok(&free_status)) {
-            fprintf(stderr, "Failed to free blocks string: %s\n", operation_status::take_message(free_status).c_str());
+            module_log::print("Failed to free blocks string: %s\n", operation_status::take_message(free_status).c_str());
         }
         return result::ok(std::move(out));
     });
@@ -2677,7 +2669,7 @@ StdLogosResult LogosBlockchainModule::get_transaction(const std::string& tx_hash
         std::string out(value);
         OperationStatus free_status = free_cstring(value);
         if (!is_ok(&free_status)) {
-            fprintf(stderr, "Failed to free transaction string: %s\n", operation_status::take_message(free_status).c_str());
+            module_log::print("Failed to free transaction string: %s\n", operation_status::take_message(free_status).c_str());
         }
         return result::ok(std::move(out));
     });
@@ -2716,7 +2708,7 @@ StdLogosResult LogosBlockchainModule::get_cryptarchia_info() const {
 
         OperationStatus free_status = free_cryptarchia_info(value);
         if (!is_ok(&free_status)) {
-            fprintf(stderr, "Failed to free cryptarchia info: %s\n", operation_status::take_message(free_status).c_str());
+            module_log::print("Failed to free cryptarchia info: %s\n", operation_status::take_message(free_status).c_str());
         }
         return result::ok(obj.dump());
     });
@@ -2741,8 +2733,7 @@ StdLogosResult LogosBlockchainModule::get_block_events(const std::string& header
         std::string out(value);
         OperationStatus free_status = free_cstring(value);
         if (!is_ok(&free_status)) {
-            fprintf(
-                stderr, "Failed to free block events string: %s\n", operation_status::take_message(free_status).c_str()
+            module_log::print("Failed to free block events string: %s\n", operation_status::take_message(free_status).c_str()
             );
         }
         return result::ok(std::move(out));
@@ -2820,7 +2811,7 @@ StdLogosResult LogosBlockchainModule::get_time_info() const {
 
         OperationStatus free_status = free_time_info(value);
         if (!is_ok(&free_status)) {
-            fprintf(stderr, "Failed to free time info: %s\n", operation_status::take_message(free_status).c_str());
+            module_log::print("Failed to free time info: %s\n", operation_status::take_message(free_status).c_str());
         }
         return result::ok(obj.dump());
     });
@@ -2990,8 +2981,7 @@ StdLogosResult LogosBlockchainModule::pow_claimable_rewards() const {
 
         OperationStatus free_status = free_pow_claimable_rewards(value);
         if (!is_ok(&free_status)) {
-            fprintf(
-                stderr, "Failed to free PoW claimable rewards: %s\n", operation_status::take_message(free_status).c_str()
+            module_log::print("Failed to free PoW claimable rewards: %s\n", operation_status::take_message(free_status).c_str()
             );
         }
         return result::ok(obj.dump());
@@ -3037,7 +3027,7 @@ StdLogosResult LogosBlockchainModule::pow_status() const {
 
         OperationStatus free_status = free_pow_status(value);
         if (!is_ok(&free_status)) {
-            fprintf(stderr, "Failed to free PoW status: %s\n", operation_status::take_message(free_status).c_str());
+            module_log::print("Failed to free PoW status: %s\n", operation_status::take_message(free_status).c_str());
         }
         return result::ok(obj.dump());
     });
