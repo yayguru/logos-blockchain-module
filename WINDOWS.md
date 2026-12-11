@@ -83,6 +83,11 @@ Short version:
    (the signer name shown is "yayguru"). That is expected for **this** build only — it is how the maintainer key is added.
    Do not Trust a package from anyone else or an unknown signer.
    After this signer is trusted: **Upgrade**, **Reinstall**, or in the Blockchain app **Settings → About → Update now**.
+   **Basecamp 0.4.2 (Windows: 0.4.2-rc.1, 10.12.2026):** Package Manager refuses a local package named
+   `blockchain_module` or `blockchain_ui` unless Logos signed it. Already installed copies keep loading.
+   On 0.4.2 install or update with the UI release's one-click installer, **Update now**, or
+   `windows/Install-LgxDirect.ps1` from the UI repo. Do not rename this package: other apps depend on
+   `blockchain_module` by that name.
 4. Applications → **Blockchain** → *Use an existing config* (existing node) or *Start a new node*.
 5. Updating: from UI 0.4.0-windows.1 on, Blockchain app → **Update now** (banner, or Settings › About) installs a
    newer signed release in one click. By hand: **Stop Node → Reinstall module → Reinstall UI → Start Node**.
