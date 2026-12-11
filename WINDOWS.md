@@ -72,7 +72,7 @@ Step-by-step user guide (download, install, back up keys, mining, stake, updatin
 
 Short version:
 
-1. Install Logos Basecamp 0.4.0 for Windows (the official setup).
+1. Install Logos Basecamp for Windows (the official setup; the newest version, tested on 0.4.0 to 0.4.2-rc.1).
 2. Download `blockchain_module-0.4.2-windows-x86_64.lgx` from the newest
    [module release](https://github.com/yayguru/logos-blockchain-module/releases)
    (current: [v0.4.2-windows.2](https://github.com/yayguru/logos-blockchain-module/releases/tag/v0.4.2-windows.2)) and
